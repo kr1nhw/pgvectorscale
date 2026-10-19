@@ -45,7 +45,10 @@ GT_IDX="${GT_IDX:-false}"   # true: also compute recall@10 vs exact top-10
 Q=("$PSQL" -h "$PGHOST" -p "$PGPORT" ${PGUSER:+-U "$PGUSER"} -d "$DB" -X -q -At -v ON_ERROR_STOP=1)
 
 # ---- 0. guards --------------------------------------------------------------
-SO=$(ls /opt/homebrew/lib/postgresql@18/vectorscale-*.dylib 2>/dev/null | head -1)
+SO=""
+for f in /opt/homebrew/lib/postgresql@18/vectorscale-*.dylib; do
+  [ -e "$f" ] && { SO=$f; break; }
+done
 if [ -n "$SO" ]; then
   KB=$(( $(stat -f %z "$SO") / 1024 ))
   echo "# installed extension: $SO (${KB}KB)"
@@ -72,7 +75,7 @@ batch() { # $1 = ef
     FROM $QUERIES q, generate_series(1,100) g;" | head -1
 }
 
-echo "engine,round,build_s,size_bytes$(printf ',ef%s_ms' $EFS)"
+echo "engine,round,build_s,size_bytes$(for ef in $EFS; do printf ',ef%s_ms' "$ef"; done)"
 for r in $(seq 1 "$ROUNDS"); do
   # The planner picks the surviving index on the column, so BOTH engines'
   # indexes must be gone before building ours — otherwise an A/B silently

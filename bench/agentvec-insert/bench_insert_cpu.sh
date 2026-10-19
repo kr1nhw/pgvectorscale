@@ -4,7 +4,7 @@
 # Runs the insert workload with pgbench and samples CPU utilisation at the
 # same time, so a run can be classified as CPU-bound or contention-bound.
 set -u
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" || exit 1
 . ./env.sh
 avb_header
 

@@ -8,7 +8,7 @@
 # The exact side is forced with enable_seqscan=on and the index side with
 # enable_seqscan=off, in separate transactions.
 set -u
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" || exit 1
 . ./env.sh
 
 TBL=$1; NQ=${2:-200}; TAG=${3:-recall}

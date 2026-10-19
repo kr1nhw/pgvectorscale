@@ -8,7 +8,7 @@
 #
 # Run after a CHECKPOINT so the full-page-write baseline is comparable.
 set -u
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" || exit 1
 . ./env.sh
 avb_header
 

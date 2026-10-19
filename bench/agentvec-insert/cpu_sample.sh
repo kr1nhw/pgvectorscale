@@ -11,7 +11,7 @@ SECS=${1:-10}
 
 read -r _ u n s i w irq sirq st _ < <(grep '^cpu ' /proc/stat)
 
-u0=$u; n0=$n; s0=$s; i0=$i; w0=$w; irq0=$irq; sirq0=$sirq; st0=$st
+u0=$u; n0=$n; s0=$s; w0=$w; irq0=$irq; sirq0=$sirq; st0=$st
 tot0=$((u+n+s+i+w+irq+sirq+st))
 
 # Sample runnable+uninterruptible threads (procs_running / procs_blocked).

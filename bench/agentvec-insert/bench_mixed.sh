@@ -9,7 +9,7 @@
 # The insert run gets a one-second head start (and is one second longer) so the
 # query window measures steady insert load rather than ramp-up.
 set -u
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" || exit 1
 . ./env.sh
 avb_header
 

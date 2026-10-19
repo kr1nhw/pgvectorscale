@@ -14,7 +14,7 @@
 #     serialized section (WAL flush, one hot page) and more write parallelism
 #     (e.g. several hot segments) can recover throughput
 set -u
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" || exit 1
 . ./env.sh
 avb_header
 

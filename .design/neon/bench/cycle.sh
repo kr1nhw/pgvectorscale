@@ -50,7 +50,10 @@ log "cycle start engine=$ENGINE db=$DB label=$LABEL n=$N layout=$LAYOUT"
 # ---- 0. the installed extension must be a RELEASE build --------------------
 # `cargo pgrx test` installs a debug build over the release one; that made every
 # build ~25x slower and silently invalidated a whole analysis pass.
-SO=$(ls "$(dirname "$PSQL")/../lib/postgresql"*/vectorscale-*.so 2>/dev/null | head -1)
+SO=""
+for f in "$(dirname "$PSQL")"/../lib/postgresql*/vectorscale-*.so; do
+  [ -e "$f" ] && { SO=$f; break; }
+done
 if [ -n "$SO" ]; then
   SO_KB=$(( $(stat -c %s "$SO" 2>/dev/null || stat -f %z "$SO") / 1024 ))
   log "installed extension: $SO (${SO_KB}KB)"
@@ -123,7 +126,7 @@ PGDATABASE="$DB" \
   bash "$BENCH_DIR/run_sweep_hnswsq.sh" "$PSQL" "$ENGINE" "$LABEL" "$SWEEP_CSV" >>"$LOG" 2>&1
 SWEEP_RC=$?
 log "sweep rc=$SWEEP_RC"
-cat "$SWEEP_CSV" | tee -a "$LOG"
+tee -a "$LOG" < "$SWEEP_CSV"
 
 # ---- 4. incremental insert -------------------------------------------------
 INSERT_CSV="$(mktemp)"
@@ -132,7 +135,7 @@ STAGING_FILE="$STAGING_FILE" N="$INSERT_N" BATCH="${BATCH:-1000}" \
   bash "$BENCH_DIR/bench_insert.sh" "$PSQL" "$ENGINE" "$DB" "$LABEL" "$INSERT_CSV" >>"$LOG" 2>&1
 INSERT_RC=$?
 log "insert rc=$INSERT_RC"
-cat "$INSERT_CSV" | tee -a "$LOG"
+tee -a "$LOG" < "$INSERT_CSV"
 
 # ---- 5. one CSV row per run ------------------------------------------------
 RUN_TS=$(date '+%Y-%m-%d %H:%M:%S')

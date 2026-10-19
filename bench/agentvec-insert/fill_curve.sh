@@ -7,7 +7,7 @@
 # segment be before inserts slow down", and it also exposes the seal event
 # (at hot_segment_max_rows) and any maintenance interference.
 set -u
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" || exit 1
 . ./env.sh
 avb_header
 
@@ -24,7 +24,7 @@ nseg() {
 
 echo "fill    target=$TBL clients=$C chunk=$CHUNK chunks=$CHUNKS"
 printf '    %-10s %-8s %-10s %-10s %-8s\n' seg_hot_before seg_after rows/s lat_ms note
-for i in $(seq 1 "$CHUNKS"); do
+for _ in $(seq 1 "$CHUNKS"); do
     B=$(hot_rows); S0=$(nseg)
     OUT=$($PGBENCH -n -c "$C" -j "$C" -t "$((CHUNK / C))" -D nk="$NK" -f "ins_$TBL.sql" 2>&1)
     T=$(awk '/tps = /{gsub(/,/,"",$3); print $3}' <<<"$OUT" | head -1)
@@ -32,7 +32,6 @@ for i in $(seq 1 "$CHUNKS"); do
     A=$(hot_rows); S1=$(nseg)
     NOTE=""
     [ "$S1" != "$S0" ] && NOTE="SEAL(+segment)"
-    note_fill="fill"
     printf '    %-14s %-10s %-10s %-8s %s\n' "$B" "$A" "${T:-FAIL}" "${L:-?}" "$NOTE"
     avb_record "fill-curve" "$TBL" "$C" "$CHUNK" "${T:-}" "${L:-}" "$TAG before=$B after=$A segs=$S1 $NOTE"
     [ -z "$T" ] && { echo "$OUT" | tail -5 >&2; break; }

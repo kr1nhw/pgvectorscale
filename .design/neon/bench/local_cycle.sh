@@ -85,10 +85,10 @@ if [ -z "${ROWS:-}" ] || [ "$ROWS" = "0" ]; then
 fi
 
 # ---- 1. kill stale index builds (by PID: killing the psql wrapper is not enough)
-STALE=$(ps aux | grep -E "CREATE INDEX|CREATE UNIQUE INDEX" | grep -v grep | awk '{print $2}')
+STALE=$(pgrep -f "CREATE INDEX|CREATE UNIQUE INDEX" || true)
 if [ -n "$STALE" ]; then
     log "killing stale CREATE INDEX backends: $STALE"
-    kill -9 $STALE 2>/dev/null
+    for pid in $STALE; do kill -9 "$pid" 2>/dev/null || true; done
     sleep 2
 fi
 

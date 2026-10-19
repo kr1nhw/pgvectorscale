@@ -3,7 +3,7 @@
 #
 # Runs pgbench with the 10-NN query script; reports queries/s.
 set -u
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" || exit 1
 . ./env.sh
 avb_header
 

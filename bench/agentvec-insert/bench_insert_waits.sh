@@ -3,7 +3,7 @@
 #
 # Runs the insert workload and samples pg_stat_activity wait events during it.
 set -u
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" || exit 1
 . ./env.sh
 avb_header
 

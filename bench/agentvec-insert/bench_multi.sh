@@ -14,12 +14,13 @@
 # row versus ~1300-1800 us for the vector index (measured: cpu_per_row.sh), so
 # it does not confound the comparison.
 set -u
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" || exit 1
 . ./env.sh
 avb_header
 
 K=$1; C=$2; SECS=$3; NK=${4:-200000}; TAG=${5:-multi}
 PREFILL=20000
+# shellcheck disable=SC2034  # parsed for the documented CLI, not wired up yet
 [ "${6:-}" = "--prefill" ] && PREFILL=${7:-20000}
 
 J=$C; [ "$J" -gt 16 ] && J=16

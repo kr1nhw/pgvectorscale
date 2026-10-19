@@ -9,7 +9,7 @@
 #
 # Sampling is at ~50 ms; the output is a share of samples per (type, event).
 set -u
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" || exit 1
 . ./env.sh
 
 SECS=${1:-10}

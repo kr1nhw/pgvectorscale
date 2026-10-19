@@ -4,7 +4,7 @@
 # Runs pgbench with the one-row-per-transaction insert script and reports
 # rows/s (= tps) plus the average client-side transaction latency.
 set -u
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" || exit 1
 . ./env.sh
 avb_header
 

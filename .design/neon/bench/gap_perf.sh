@@ -28,7 +28,7 @@ echo "profiling engine=$ENGINE ef=$EF for ${SECS}s on $TABLE"
     echo "\o /dev/null"
     # ~2000 queries per profile window, cycling the query set so the whole
     # bench_queries table is touched rather than one hot query.
-    for r in $(seq 1 20); do
+    for _ in $(seq 1 20); do
         for qid in $(seq 0 99); do
             echo "SELECT count(*) FROM (SELECT id FROM $TABLE ORDER BY embedding <-> (SELECT q FROM bench_queries WHERE qid = $qid) LIMIT 10) s;"
         done

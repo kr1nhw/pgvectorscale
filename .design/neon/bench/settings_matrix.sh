@@ -55,7 +55,7 @@ drop_indexes() {
 
 # query sweep via gap_sweep.py; echoes "q10,q40,q160,q640" (mean ms, LIMIT 10)
 query_sweep() { # $1 = engine name
-  python3 "$BENCH/gap_sweep.py" "$1" "$(echo $EFS | tr ' ' ',')" "$TABLE" 100 /tmp/gap_sweep_matrix.csv \
+  python3 "$BENCH/gap_sweep.py" "$1" "$(echo "$EFS" | tr ' ' ',')" "$TABLE" 100 /tmp/gap_sweep_matrix.csv \
     | awk -F, '$3==10 {printf "%s,", $5} END {print ""}' | sed 's/,$//'
 }
 

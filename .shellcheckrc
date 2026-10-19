@@ -1,0 +1,6 @@
+# The benchmark scripts source a shared sibling environment (`. ./env.sh`).
+# Follow it, and resolve relative sources from the *script's* directory: the
+# Makefile feeds `find . -name '*.sh'` to shellcheck from the repo root, so the
+# working directory is not the script's directory.
+external-sources=true
+source-path=SCRIPTDIR

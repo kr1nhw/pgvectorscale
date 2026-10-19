@@ -74,11 +74,11 @@ collect_times() { # $1=param_value ; fills $WORK/times.txt with per-query ms
     else
       echo "SET hnsw.ef_search = $val;"
     fi
-    echo '\timing on'
+    printf '%s\n' '\timing on'
     for qid in $(seq 0 99); do
       echo "SELECT id FROM items_10m ORDER BY embedding <-> (SELECT q FROM bench_queries WHERE qid=$qid) LIMIT 10;"
     done
-    echo '\timing off'
+    printf '%s\n' '\timing off'
   } > "$WORK/timed.sql"
 
   # warmup: same queries untimed

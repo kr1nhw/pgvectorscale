@@ -1,6 +1,8 @@
 #!/bin/bash
 # Shared environment for the agentvec insertion benchmark.
 # Source this from the other scripts; do not execute directly.
+#
+# shellcheck disable=SC2034  # every variable here is read by the sourcing script
 
 : "${PGBIN:=/root/pg17-release/bin}"
 : "${PGHOST_:=/tmp}"
@@ -25,7 +27,7 @@ avb_log() { echo "$*" | tee -a "$AVB_DIR/run.log" >&2; }
 # Append one measured data point.
 # avb_record <phase> <target> <clients> <secs> <tps> <lat_ms> <note>
 avb_record() {
-    printf '%s,%s,%s,%s,%s,%s,%s\n' \
+    printf '%s,%s,%s,%s,%s,%s,%s,%s\n' \
         "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" "$2" "$3" "$4" "$5" "$6" "${7:-}" \
         >> "$AVB_RESULTS"
 }

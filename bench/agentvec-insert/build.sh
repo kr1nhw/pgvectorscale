@@ -8,7 +8,7 @@
 # The full compiler output goes to build_full.log; only the tail is echoed, so a
 # failure can still be inspected after the fact.
 set -u
-cd /data1/avwork
+cd /data1/avwork || exit 1
 export PGRX_HOME=/root/.pgrx-hnswsq
 export RUSTFLAGS="-C target-feature=+avx2,+fma -C debuginfo=2"
 export PATH="/root/.cargo/bin:$PATH"

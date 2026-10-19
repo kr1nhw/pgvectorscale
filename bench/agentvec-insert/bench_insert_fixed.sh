@@ -9,7 +9,7 @@
 #
 # Reports rows/s computed from the measured wall time, plus pgbench's own tps.
 set -u
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" || exit 1
 . ./env.sh
 avb_header
 
