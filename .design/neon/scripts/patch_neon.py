@@ -19,7 +19,13 @@ REPO_ROOT = Path(sys.argv[1] if len(sys.argv) > 1 else
 CARGO_TOML = REPO_ROOT / "pgvectorscale" / "Cargo.toml"
 ENTRY_RS = REPO_ROOT / "pgvectorscale" / "src" / "access_method" / "ivf" / "entry.rs"
 
-FEATURE_LINE = 'neon = []\n'
+# The feature must imply `pgrx/unsafe-postgres`: pgrx refuses to compile against
+# a non-vanilla ABI otherwise.  Older checkouts may still carry `neon = []`,
+# which builds only if the flag is passed on the command line (and silently
+# produces an artifact with a vanilla magic block, i.e. "magic block mismatch"
+# at CREATE EXTENSION on a Neon compute).
+FEATURE_LINE = 'neon = ["pgrx/unsafe-postgres"]\n'
+PREV_FEATURE_LINE = 'neon = []\n'
 
 OLD_ENTRY = """            let reln = (*rel).rd_smgr;
             let reln = if reln.is_null() {
@@ -54,15 +60,21 @@ def main() -> int:
 
     s = CARGO_TOML.read_text()
     if FEATURE_LINE in s:
-        print(f"ok: {CARGO_TOML.name} already has the `neon` feature")
+        print(f"ok: {CARGO_TOML.name} already has the wired `neon` feature")
+    elif PREV_FEATURE_LINE in s:
+        CARGO_TOML.write_text(s.replace(PREV_FEATURE_LINE, FEATURE_LINE, 1))
+        print(f"upgraded: {CARGO_TOML.name} `neon` now implies pgrx/unsafe-postgres")
+        changed = True
     else:
         old = "build_parallel = []\n"
         assert s.count(old) == 1, f"anchor line not found exactly once in {CARGO_TOML}"
         new = (
             old
-            + "# Build against Neon's PostgreSQL fork, which has a modified smgr ABI\n"
-            + "# (`smgropen` takes an extra `relpersistence` argument) and a different\n"
-            + "# `FMGR_ABI_EXTRA` (requires `pgrx/unsafe-postgres`).\n"
+            + "# Build against Neon's PostgreSQL fork: `smgropen()` takes an extra\n"
+            + "# `relpersistence` argument and `FMGR_ABI_EXTRA` is \"Neon Postgres\".\n"
+            + "# Implies `pgrx/unsafe-postgres` (pgrx otherwise refuses the fork's ABI)\n"
+            + "# and requires pg_sys generated from the fork's pg_config; src/lib.rs\n"
+            + "# fails the build if that is not the case.\n"
             + FEATURE_LINE
         )
         CARGO_TOML.write_text(s.replace(old, new, 1))

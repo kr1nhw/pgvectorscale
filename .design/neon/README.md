@@ -96,11 +96,24 @@ let reln = if reln.is_null() {
 [features]
 ...
 build_parallel = []
-# Build against Neon's PostgreSQL fork, which has a modified smgr ABI
-# (`smgropen` takes an extra `relpersistence` argument) and a different
-# `FMGR_ABI_EXTRA` (requires `pgrx/unsafe-postgres`).
-neon = []
+# Build against Neon's PostgreSQL fork: `smgropen()` takes an extra
+# `relpersistence` argument and `FMGR_ABI_EXTRA` is "Neon Postgres".
+# Implies `pgrx/unsafe-postgres` (pgrx otherwise refuses the fork's ABI) and
+# requires pg_sys generated from the fork's pg_config; src/lib.rs fails the
+# build if that is not the case.
+neon = ["pgrx/unsafe-postgres"]
 ```
+
+`pg_module_magic!()` copies `FMGR_ABI_EXTRA` into the module's magic block, and
+pgrx generates `pg_sys` from whichever `pg_config` the active pgrx config
+points at. So the `neon` feature is only safe together with
+`cargo pgrx init --pg17 <neon pg_config>` (which regenerates the bindings) —
+otherwise the artifact carries `"PostgreSQL"` and every Neon compute rejects it
+with `magic block mismatch`. `src/lib.rs` now checks the ABI at **build** time
+in both directions, so that artifact can no longer be produced silently.
+`scripts/build-neon.sh` preflights the fork's `pg_config_manual.h` before building and
+asserts the packaged `.so` carries the fork's ABI afterwards; `VECTORSCALE_EXPECT_ABI`
+covers a fork whose ABI string differs from Neon's.
 
 **Current HEAD already contains this.** If you are applying it to an older
 checkout or another fork, `scripts/patch_neon.py` applies exactly these two
@@ -186,6 +199,16 @@ Notes:
 # on the compute (or anywhere the psql can reach it):
 .design/neon/scripts/test-neon.sh \
   "/data1/neon-test/pg_install/v17/bin/psql -h 127.0.0.1 -p 55432 -U cloud_admin -d postgres"
+```
+
+First, confirm the artifact itself matches the server it loaded into:
+
+```sql
+SELECT * FROM vectorscale_build_info();
+--  abi                     | Neon Postgres | fork      <- must say fork, not vanilla
+--  built_for_postgres      | 170005        |
+--  server_postgres         | 170005        |           <- status must be empty (no MISMATCH)
+--  neon_feature            | true          |
 ```
 
 `tests/ivf_functional.sql` covers, in order:
@@ -304,8 +327,10 @@ Real issues hit while bringing this up, with fixes:
 | `Could not find package pgvectorscale` | same — the package is `vectorscale` |
 | `$PGRX_HOME does not exist` / `config.toml not found` | `mkdir -p ~/.pgrx` and run `cargo pgrx init --pg17 <pg_config>` |
 | `Permission denied (os error 13)` during package | repo/target dir not writable by the build user; `chown -R` the checkout (on Neon boxes, **always** build and run as the service user, not root — root-owned files crash the pageserver) |
-| `error[E0080]: ... Unsupported Postgres ABI` | Neon's `FMGR_ABI_EXTRA`; add `pgrx/unsafe-postgres` |
-| `error[E0061]: smgropen ... argument #3 of type i8 is missing` | missing the `neon` feature (run `scripts/patch_neon.py`) |
+| `error[E0080]: ... Unsupported Postgres ABI` | Neon's `FMGR_ABI_EXTRA`; build with `--features neon` (it implies `pgrx/unsafe-postgres` now — older checkouts needed the flag on the command line) |
+| `error[E0061]: smgropen ... argument #3 of type i8 is missing` | missing the `neon` feature, or pgrx bindings still generated from vanilla headers — run `scripts/patch_neon.py`, then `cargo pgrx init --pg17 <neon pg_config>` |
+| `error[E0080]: vectorscale: the neon feature targets Neon's ABI, but pg_sys was generated from other PostgreSQL headers` | exactly the build-time check added for the bug below: `$PGRX_HOME/config.toml` still points at vanilla PG. Re-run `cargo pgrx init --pg17 <neon pg_config>` (or use `scripts/build-neon.sh`), then rebuild |
+| **`ERROR: incompatible library ".../vectorscale-0.9.0.so": magic block mismatch`** at `CREATE EXTENSION` | the artifact's magic block does not match the server. Three causes, in order of likelihood: **(a)** built while `$PGRX_HOME`'s `pg17` entry pointed at vanilla PostgreSQL, so `pg_sys` (and the magic block) says `"PostgreSQL"` — fix: `cargo pgrx init --pg17 <neon pg_config>` then rebuild; `src/lib.rs` now fails this build and `build-neon.sh` preflights the pg_config's `FMGR_ABI_EXTRA`, so both paths catch it before deploy. **(b)** built for the wrong major (e.g. `pg18` bindings deployed on the 17.5 fork) — build with `--features pg17 …` and `--no-default-features`. **(c)** stale `.so` in `$libdir` from an earlier vanilla build: `ls -l` the file the error names and reinstall from the current `target-neon/` artifact. Before shipping, check the artifact itself: `strings -a vectorscale-0.9.0.so | grep -c \"Neon Postgres\"` must be non-zero (a vanilla artifact contains the bare `PostgreSQL` magic string instead) — `scripts/build-neon.sh` now asserts this after packaging. After deploy, verify with `SELECT * FROM vectorscale_build_info();` (row `abi`, and no `MISMATCH` in `server_postgres`) |
 | `data type vector has no default operator class for access method "ivf"` | name the opclass explicitly: `USING ivf (embedding vector_l2_ops)` |
 | Compute dies right after "ready"; `background worker "WAL proposer" ... signal 11` | pageserver's sticky in-memory `corruption_detected` flag (set by an earlier `critical_timeline!` walredo failure) rides in every feedback; neon HEAD then hits its own NULL-deref bug in `record_pageserver_feedback` (`databricks_metrics_shared` is NULL unless `lakebase_mode=on`). Fix: **restart the pageserver** to clear the flag — after making sure the pgxn extensions really match the fork. |
 | Basebackup/redo slow, `compute startup timed out` | `neon_local endpoint start main --start-timeout 600s` |

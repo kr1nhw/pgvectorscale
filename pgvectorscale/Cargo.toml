@@ -23,10 +23,15 @@ pg17 = ["pgrx/pg17", "pgrx-tests/pg17"]
 pg18 = ["pgrx/pg18", "pgrx-tests/pg18"]
 pg_test = []
 build_parallel = []
-# Build against Neon's PostgreSQL fork, which has a modified smgr ABI
-# (`smgropen` takes an extra `relpersistence` argument) and a different
-# `FMGR_ABI_EXTRA` (requires `pgrx/unsafe-postgres`).
-neon = []
+# Build against Neon's PostgreSQL fork: `smgropen()` takes an extra
+# `relpersistence` argument and `FMGR_ABI_EXTRA` is "Neon Postgres" instead of
+# "PostgreSQL".  Enabling this implies `pgrx/unsafe-postgres`, because pgrx
+# otherwise refuses to compile against a non-vanilla ABI, and it *requires*
+# `pg_sys` to have been generated from the fork's `pg_config` (see
+# `cargo pgrx init --pg17 <neon pg_config>`, or
+# .design/neon/scripts/build-neon.sh) — otherwise the magic block cannot match
+# and the library fails to load.  `src/lib.rs` enforces that at build time.
+neon = ["pgrx/unsafe-postgres"]
 
 [lints.rust]
 unexpected_cfgs = { level = "allow", check-cfg = [

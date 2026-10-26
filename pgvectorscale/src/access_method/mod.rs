@@ -353,6 +353,44 @@ pub fn smallint_array_overlap(left: Array<i16>, right: Array<i16>) -> bool {
 mod tests {
     use super::*;
 
+    /// The deployment self-check must report the ABI the magic block carries and
+    /// flag a build/server major mismatch; both are what a bad-magic deploy
+    /// silently gets wrong.
+    #[pg_test]
+    fn test_vectorscale_build_info() -> spi::Result<()> {
+        let rows: Vec<(String, String, String)> = Spi::connect(|client| {
+            let table = client.select(
+                "SELECT field, value, status FROM vectorscale_build_info()",
+                None,
+                &[],
+            )?;
+            let mut out = Vec::new();
+            for row in table {
+                out.push((
+                    row.get::<String>(1)?.expect("field"),
+                    row.get::<String>(2)?.expect("value"),
+                    row.get::<String>(3)?.expect("status"),
+                ));
+            }
+            Ok::<Vec<(String, String, String)>, spi::Error>(out)
+        })?;
+        let get = |name: &str| {
+            rows.iter()
+                .find(|r| r.0 == name)
+                .cloned()
+                .unwrap_or_else(|| panic!("missing row {name}"))
+        };
+        let abi = get("abi");
+        assert_eq!(abi.1, pg_sys::FMGR_ABI_EXTRA.to_string_lossy());
+        // Test builds run on a vanilla server of the same major version.
+        assert_eq!(abi.2, "vanilla");
+        assert_eq!(get("server_postgres").2, "");
+        assert!(!get("version").1.is_empty());
+        assert!(!get("target").1.is_empty());
+        assert!(get("neon_feature").1 == "true" || get("neon_feature").1 == "false");
+        Ok(())
+    }
+
     #[pg_test]
     fn test_empty_overlap() -> spi::Result<()> {
         // Test overlap with arrays containing only NULL values
