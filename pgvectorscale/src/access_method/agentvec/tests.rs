@@ -387,6 +387,57 @@ mod tests {
         Ok(())
     }
 
+    /// `_PG_init` must be exported by the shared library.
+    ///
+    /// Every reloption (`ivf_lists`, `search_candidates`, `hot_segment_max_rows`,
+    /// ...) and every `agentvec.*` GUC is registered from `_PG_init`.  When it is
+    /// missing from `lib.rs` the build still succeeds and the library still
+    /// loads, so nothing fails until the first `CREATE INDEX ... WITH (...)`,
+    /// which then reports
+    ///
+    ///     ERROR:  unrecognized parameter "ivf_lists"
+    ///
+    /// — the exact symptom this crate hit once and must never hit again.
+    #[pg_test]
+    fn test_pg_init_registers_reloptions_and_gucs() -> spi::Result<()> {
+        let maintenance_guc = Spi::get_one::<i64>(
+            "SELECT count(*) FROM pg_settings WHERE name = 'agentvec.maintenance_worker'",
+        )?
+        .expect("count");
+        assert_eq!(
+            maintenance_guc, 1,
+            "_PG_init did not run: agentvec.maintenance_worker is not registered"
+        );
+
+        let diskann_guc = Spi::get_one::<i64>(
+            "SELECT count(*) FROM pg_settings WHERE name = 'diskann.query_search_list_size'",
+        )?
+        .expect("count");
+        assert_eq!(
+            diskann_guc, 1,
+            "_PG_init did not run: diskann.query_search_list_size is not registered"
+        );
+
+        // Reloptions are registered per relopt kind, so a successful CREATE
+        // INDEX with a non-default option is the end-to-end proof.
+        Spi::run(
+            "CREATE TABLE t_pg_init_guard(id serial primary key, v vector(4));
+             CREATE INDEX idx_pg_init_guard ON t_pg_init_guard USING agentvec (v vector_l2_ops)
+                WITH (hot_segment_max_rows = 100, ivf_lists = 8, ivf_probes = 4,
+                      rabitq_bits = 1, search_candidates = 1000);",
+        )?;
+        let options = Spi::get_one::<String>(
+            "SELECT array_to_string(reloptions, ',') FROM pg_class
+              WHERE relname = 'idx_pg_init_guard'",
+        )?
+        .expect("reloptions stored");
+        assert!(
+            options.contains("ivf_lists=8"),
+            "reloptions not persisted, got: {options}"
+        );
+        Ok(())
+    }
+
     /// Recall of the converted IVF-RaBitQ segments against exact ground truth.
     #[pg_test]
     fn test_agentvec_consolidate_recall_vs_exact() -> spi::Result<()> {

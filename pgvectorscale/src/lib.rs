@@ -102,6 +102,33 @@ const EXTENSION_NAME: *const pgrx::ffi::c_char = {
     NAME.as_ptr() as *const pgrx::ffi::c_char
 };
 
+/// Module initializer — PostgreSQL calls this once per backend, when the
+/// library is first loaded.
+///
+/// It is load-bearing: `add_string_reloption`/`add_int_reloption` and
+/// `DefineCustom*Variable` run only from here, so without it every
+/// `CREATE INDEX ... WITH (ivf_lists = ..., search_candidates = ...)` fails with
+/// `unrecognized parameter "ivf_lists"`, and every `agentvec.*` / `ivf.*` /
+/// `hnswsq.*` GUC is missing.  The failure is silent at build time and only
+/// appears at CREATE INDEX time on a fresh server, so
+/// `test_pg_init_registers_reloptions_and_gucs` guards against losing it again.
+#[allow(non_snake_case)]
+#[pg_guard]
+pub unsafe extern "C-unwind" fn _PG_init() {
+    access_method::distance::init();
+    access_method::options::init();
+    access_method::guc::init();
+    access_method::ivf::options::init();
+    access_method::hnswsq::options::init();
+    access_method::agentvec::options::init();
+}
+
+#[allow(non_snake_case)]
+#[pg_guard]
+pub extern "C-unwind" fn _PG_fini() {
+    // noop
+}
+
 /// What this artifact was built for, and whether the server it is running on
 /// agrees — the post-deploy counterpart of the build-time ABI guard above.
 ///
