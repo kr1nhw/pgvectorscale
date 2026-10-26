@@ -149,7 +149,7 @@ spec:
       command: ["/data1/neon1711/target/release/safekeeper"]
       args:
         - "-D"
-        - "/data1/neon-bench/.neon/safekeepers/sk1"
+        - "/var/lib/neon-sk/sk1"
         - "--id"
         - "1"
         - "--listen-pg"
@@ -160,10 +160,16 @@ spec:
         - "sk-1"
         - "--broker-endpoint"
         - "http://127.0.0.1:50051/"
-      volumeMounts: [{name: data1, mountPath: /data1}]
+      volumeMounts:
+        - {name: data1, mountPath: /data1}
+        # WAL retention grows to tens of GB during a bulk load; keep it off the
+        # volume that holds the pageserver's layers.
+        - {name: skdata, mountPath: /var/lib/neon-sk}
   volumes:
     - name: data1
       hostPath: {path: /data1, type: Directory}
+    - name: skdata
+      hostPath: {path: /var/lib/neon-sk, type: DirectoryOrCreate}
 ---
 apiVersion: v1
 kind: Pod

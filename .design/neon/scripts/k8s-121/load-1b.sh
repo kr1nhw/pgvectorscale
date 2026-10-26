@@ -26,6 +26,8 @@ WORK="${WORK:-/data1/kr}"
 DB="${DB:-krbench}"
 PSRC="/root/pg17-release/bin/psql -h 127.0.0.1 -p 54331 -U pgtest -X -A -t -q -d postgres -v ON_ERROR_STOP=1"
 PNEON="/data1/neon1711/pg_install/v17/bin/psql -h 127.0.0.1 -p 55432 -U cloud_admin -X -q -d $DB -v ON_ERROR_STOP=1"
+# same client without -q: the COPY command tag ("COPY <rows>") is the row count
+PNEON_TAG="${PNEON/ -q / }"
 
 mkdir -p "$WORK"
 DONE="$WORK/load.done"
@@ -93,7 +95,7 @@ copy_chunk() {
     sql="$(chunk_sql "$lo" "$hi")"
     t0=$(date +%s)
     out=$( { $PSRC -c "COPY ($sql) TO STDOUT (FORMAT binary)" \
-             | $PNEON -c "COPY items_1b FROM STDIN (FORMAT binary)"; } 2>&1 )
+             | $PNEON_TAG -c "COPY items_1b FROM STDIN (FORMAT binary)"; } 2>&1 )
     local rc=$?
     t1=$(date +%s)
     if [ $rc -ne 0 ]; then

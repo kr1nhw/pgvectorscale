@@ -113,8 +113,30 @@ Also: the pageserver refuses to start with `remote_storage` unset
 it is not an option.
 
 The compute's LFC is a real file (`pgdata/file.cache`, grows to
-`neon.max_file_cache_size`) and `pg_wal` grows to `max_wal_size`: budget ~48 GB +
-128 GB on top of the dataset.
+`neon.max_file_cache_size`) and `pg_wal` grows to `max_wal_size`, so budget those
+on top of the dataset.
+
+During the 1B load the volume that needed watching was `/data1`, because **three**
+things grow there at once: pageserver layers (~1.1x the table), compute `pg_wal`
+(capped by `max_wal_size`) and the safekeeper's WAL retention (which tracked
+`pg_wal` almost exactly). With the dataset at 585 GB that overflows 2 TB minus the
+source table. Two changes made the load fit:
+
+* `max_wal_size` 128 GB → **32 GB** (`checkpoint_timeout` 30 min). On a Neon
+  compute `ALTER SYSTEM SET` may block on the config file, so it is applied
+  through the endpoint's `postgresql.conf`; when the compute is already running,
+  `ALTER SYSTEM` + `pg_reload_conf()` works and takes effect for the checkpointer
+  without a restart.
+* the safekeeper's data directory moved to the root disk
+  (`scripts/move-safekeeper.sh`, pod arg `-D /var/lib/neon-sk/sk1`).
+
+Also learned the hard way: **a compute restart on a large timeline is not cheap**.
+The pod's `pgdata` is ephemeral, so `compute_ctl` asks the pageserver for a fresh
+basebackup of the whole timeline, and it refuses to start until the pageserver has
+ingested up to the safekeeper's LSN. If the pageserver is behind (it was ~22 GB
+behind after a killed load), the compute sits in `Timed out while waiting for WAL
+record at LSN … to arrive` for as long as that takes. Restart the compute before
+the table gets large, or budget the catch-up plus basebackup time.
 
 ## Load pipeline and its measured ceiling
 

@@ -4,6 +4,7 @@
 #
 #   bench-1b.sh [N_LATENCY_QUERIES]
 set -uo pipefail
+export KUBECONFIG=/etc/rancher/k3s/k3s.yaml
 PGBIN=/data1/neon1711/pg_install/v17/bin
 P="$PGBIN/psql -h 127.0.0.1 -p 55432 -U cloud_admin -X -q -d ${DB:-krbench}"
 PGB="$PGBIN/pgbench"
@@ -30,7 +31,10 @@ printf "   %-34s = %s\n" "items_1b rows (reltuples)" "$($P -tAc "select reltuple
 printf "   %-34s = %s\n" "items_1b size" "$($P -tAc "select pg_size_pretty(pg_total_relation_size('items_1b'))")"
 printf "   %-34s = %s\n" "items_1b_av size" "$($P -tAc "select pg_size_pretty(pg_relation_size('items_1b_av'))")"
 printf "   %-34s = %s\n" "items_1b_av reloptions" "$($P -tAc "select array_to_string(reloptions,', ') from pg_class where relname='items_1b_av'")"
-printf "   %-34s = %s\n" "LFC file" "$($P -tAc "select coalesce(pg_size_pretty(sum(size)),'0') from pg_ls_dir('.') d, lateral pg_stat_file('./'||d) where d like 'pg_lfc%'")"
+printf "   %-34s = %s\n" "LFC file on disk" "$(du -h /data1/neon-bench/.neon/endpoints/main/pgdata/file.cache 2>/dev/null | cut -f1)"
+printf "   %-34s = %s\n" "compute pg_wal" "$(du -sh /data1/neon-bench/.neon/endpoints/main/pgdata/pg_wal 2>/dev/null | cut -f1)"
+printf "   %-34s = %s\n" "pageserver local layers" "$(du -sh /data1/neon-bench/.neon/pageserver_1 2>/dev/null | cut -f1)"
+printf "   %-34s = %s\n" "pageserver durable copy" "$(du -sh /var/lib/neon-remote 2>/dev/null | cut -f1)"
 
 $P -c "CREATE INDEX IF NOT EXISTS bench_queries_qid ON bench_queries(qid)" >/dev/null 2>&1
 
@@ -42,16 +46,16 @@ $P -tAc "
   SELECT 'recall@10  = '||round(avg(hit)::numeric,4)||'  over '||count(*)||' queries'
   FROM (
     SELECT (SELECT count(*) FROM (SELECT id FROM items_1b ORDER BY embedding <-> bq.q LIMIT 10) a
-             WHERE a.id = ANY (bq.ids[1:10]))::numeric / 10 AS hit
-    FROM gt_1b bq) s;"
+             WHERE a.id = ANY (g.ids[1:10]))::numeric / 10 AS hit
+    FROM gt_1b g JOIN bench_queries bq ON bq.qid = g.qid) s;"
 $P -tAc "
   SET enable_seqscan = off;
   SET jit = off;
   SELECT 'recall@100 = '||round(avg(hit)::numeric,4)||'  over '||count(*)||' queries'
   FROM (
     SELECT (SELECT count(*) FROM (SELECT id FROM items_1b ORDER BY embedding <-> bq.q LIMIT 100) a
-             WHERE a.id = ANY (bq.ids[1:100]))::numeric / 100 AS hit
-    FROM gt_1b bq) s;"
+             WHERE a.id = ANY (g.ids[1:100]))::numeric / 100 AS hit
+    FROM gt_1b g JOIN bench_queries bq ON bq.qid = g.qid) s;"
 
 # --------------------------------------------- sequential per-query latency
 log "== sequential latency: $N queries =="

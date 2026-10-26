@@ -1,0 +1,123 @@
+# agentvec on Neon's storage stack — 1B BIGANN on k3s (121.37.117.106)
+
+Status: **in progress** (load running). Numbers below are filled in as the run
+completes; anything marked `—` is still pending.
+
+## What this is
+
+The same workload as the plain-PostgreSQL 1B result in
+[`agentvec_system_design_and_implementation_plan.md`](agentvec_system_design_and_implementation_plan.md)
+— 1B BIGANN vectors, 128-d, `agentvec` at `search_candidates=8000`,
+`ivf_probes=256`, `ivf_lists=2000`, `rabitq_bits=1` — but with the table and the
+index living in **Neon's storage architecture** instead of PostgreSQL heap files:
+
+| component | where |
+|---|---|
+| compute (PostgreSQL 17.5, Neon fork) + this branch's `vectorscale` | k3s pod `neon-compute-main`, `:55432` |
+| pageserver (all table/index pages) | k3s pod `neon-pageserver` |
+| safekeeper (WAL) | k3s pod `neon-safekeeper` |
+| storage_broker, storage_controller, controller metadata PG | k3s pods |
+| cluster | single-node k3s v1.29.10+k3s1 on 121.37.117.106 (32 vCPU, 121 GB RAM) |
+
+Deployment recipe: [`../scripts/k8s-121/README.md`](../scripts/k8s-121/README.md)
+(manifests, image, loader, benchmark harness).
+
+## Compute settings
+
+| setting | value |
+|---|---|
+| `shared_buffers` | 8 GB |
+| `neon.max_file_cache_size` | 48 GB (**LFC on**) |
+| `neon.file_cache_size_limit` | 48 GB |
+| `effective_io_concurrency` | 64 |
+| `maintenance_work_mem` | 4 GB |
+| `max_parallel_maintenance_workers` | 4 |
+| `work_mem` | 32 MB |
+| `fsync` | on |
+| `autovacuum` | off |
+| `max_wal_size` / `checkpoint_timeout` | 128 GB / 1 h |
+| `wal_level` | replica |
+| `max_replication_write_lag` | 512 MB |
+
+## Load
+
+Source: `item_1b` in the local plain-PostgreSQL 1B copy (port 54331, 585 GB heap,
+1,000,000,512 rows) streamed with `COPY … (FORMAT binary)` into the compute, one
+400k-page **physical** range per transaction (`Tid Range Scan`), single stream.
+
+| metric | value |
+|---|---|
+| chunks | 179 × 400,000 pages |
+| rows per chunk | 5,600,000 |
+| seconds per chunk | 69–76 |
+| load rate | ~75–80k rows/s (36–41 MB/s) |
+| wall clock | — (started 23:38) |
+
+Why no primary key and why a single stream: see the measured table in
+[`../scripts/k8s-121/README.md`](../scripts/k8s-121/README.md). Nothing in the
+benchmark looks rows up by id (recall compares the ids the ANN scan returns against
+`gt_1b`), and the ingest path is serialised per timeline, so extra streams only add
+contention.
+
+## Index build
+
+| metric | value |
+|---|---|
+| parameters | `ivf_lists=2000, rabitq_bits=1, hot_segment_max_rows=50000, search_candidates=8000, ivf_probes=256` |
+| wall clock | — |
+| size | — |
+
+## Recall
+
+Ground truth: `gt_1b`, 200 queries × top-100 exact neighbours computed by brute
+force on this box (the same GT the plain-PostgreSQL numbers used).
+
+| metric | value |
+|---|---|
+| recall@10 | — |
+| recall@100 | — |
+
+Plain-PostgreSQL reference for the same index parameters: **0.9905**. Any
+difference here would be a bug, not a tuning effect: the graph and the codes are
+built from the same vectors.
+
+## Latency (sequential, 200 distinct queries)
+
+| metric | ms |
+|---|---|
+| mean | — |
+| p50 | — |
+| p90 | — |
+| p99 | — |
+
+Plain-PostgreSQL reference: mean 535, p50 522, p90 619, p99 743.
+
+## Parallel throughput
+
+| concurrency | QPS | latency avg |
+|---|---|---|
+| 1 | — | — |
+| 4 | — | — |
+| 8 | — | — |
+| 16 | — | — |
+| 32 | — | — |
+
+Plain-PostgreSQL reference: 1.79 QPS at C=1, saturating at ~3.4 QPS from C=8.
+
+## Notes / findings from the deployment
+
+1. **`_PG_init` regression** (fixed in `f01eae1`): `b8730bb` deleted `_PG_init` from
+   `lib.rs`, so no reloption or GUC was ever registered on any server — the first
+   `CREATE INDEX … WITH (ivf_lists = …)` failed with `unrecognized parameter`.
+   This is exactly the error that stopped the earlier Neon-on-k3s 1B rebuild and
+   had no explanation at the time.
+2. The pageserver keeps a **local and a durable copy of every layer**. `neon_local`
+   points the durable copy at `local_fs_remote_storage` next to the tenant dirs,
+   i.e. 2× the dataset on one volume; it now lives on the root disk. Removing the
+   old copy while a timeline was live made gc reclaim the local layers — the
+   timeline's data was lost and the stack was rebuilt from scratch.
+3. `remote_storage` cannot simply be unset: this pageserver refuses to start
+   (`no remote storage configured, this is a deprecated configuration`).
+4. Load throughput is bounded by the WAL → safekeeper → pageserver ingest path
+   (CPU ~85 % idle, device ~28–41 MB/s, no gain from parallelism), and a primary
+   key costs ~30 % of the load rate.
