@@ -160,6 +160,12 @@ spec:
         - "sk-1"
         - "--broker-endpoint"
         - "http://127.0.0.1:50051/"
+        # Without this the safekeeper never removes WAL: removal is gated on the
+        # WAL-backup horizon, and this dev stack has no S3 to back up to, so the
+        # timeline grew unbounded (115 GB after 220M loaded rows).  With backup
+        # disabled it removes WAL as soon as the compute and the pageserver are
+        # done with it.
+        - "--disable-wal-backup"
       volumeMounts:
         - {name: data1, mountPath: /data1}
         # WAL retention grows to tens of GB during a bulk load; keep it off the
