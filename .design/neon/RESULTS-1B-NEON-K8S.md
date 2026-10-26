@@ -48,10 +48,20 @@ Source: `item_1b` in the local plain-PostgreSQL 1B copy (port 54331, 585 GB heap
 | metric | value |
 |---|---|
 | chunks | 179 × 400,000 pages |
-| rows per chunk | 5,600,000 |
-| seconds per chunk | 69–76 |
-| load rate | ~75–80k rows/s (36–41 MB/s) |
-| wall clock | — (started 23:38) |
+| rows per chunk | 5,600,000 (the last one 3,519,869) |
+| rows committed | **1,000,319,869** |
+| seconds per chunk | 53–76, degrading to ~110 s whenever the pageserver fell behind |
+| load rate | **~75–80k rows/s (40–45 MB/s)** in steady state |
+| wall clock | 23:38 → 03:36 = **3 h 58 min**, of which ~40 min was spent on two forced restarts |
+
+The load is not the end of the story: **the pageserver ingests the WAL behind the
+loader at ~29–40 MB/s**, so by the time the last chunk committed it was still
+~276 GB of WAL behind. Page reads block on the pageserver's ingest position
+(`[NEON_SMGR] no response received from pageserver`), so the index build cannot
+start until that backlog is materialised — another ~1.5–2 h of catch-up that no
+amount of compute-side tuning removes. Measured end-to-end: the *pageserver's*
+single-timeline WAL ingest rate, not the loader, is the real limit of this
+deployment.
 
 Why no primary key and why a single stream: see the measured table in
 [`../scripts/k8s-121/README.md`](../scripts/k8s-121/README.md). Nothing in the
