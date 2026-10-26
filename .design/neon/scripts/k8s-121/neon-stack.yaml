@@ -1,0 +1,201 @@
+# Neon dev-stack services running as k8s pods on 121.37.117.106 (k3s v1.29.10).
+#
+# Layout mirrors what `neon_local` starts on the host, but the processes live in
+# the cluster:
+#   * hostNetwork: true          -> they bind the same 127.0.0.1 ports neon_local
+#                                   and each other expect (9898/6400 pageserver,
+#                                   5454 safekeeper, 50051 broker, 1234 controller,
+#                                   1235 controller metadata PG, 55432 compute).
+#   * hostPath /data1            -> /data1/neon-bench/.neon holds every data
+#                                   directory, so a pod and a host process are
+#                                   interchangeable and data survives either way.
+#   * runAsUser 1001 (neon1711)  -> matches the ownership of the data dirs.
+#   * image neonhost/rootfs:1    -> the host's own userland (see
+#                                   build-host-image-121.sh), so the host's Neon
+#                                   binaries run with the host's glibc and no
+#                                   registry access is needed.
+#
+# Apply order is handled by pod restart: every service retries its peers.
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: neon
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: neon-broker
+  namespace: neon
+  labels: {app: neon, component: storage-broker}
+spec:
+  hostNetwork: true
+  restartPolicy: Always
+  securityContext: {runAsUser: 1001, runAsGroup: 1001}
+  containers:
+    - name: broker
+      image: neonhost/rootfs:1
+      imagePullPolicy: IfNotPresent
+      command: ["/data1/neon1711/target/release/storage_broker"]
+      args: ["--listen-addr=127.0.0.1:50051"]
+      volumeMounts: [{name: data1, mountPath: /data1}]
+  volumes:
+    - name: data1
+      hostPath: {path: /data1, type: Directory}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: neon-controller-db
+  namespace: neon
+  labels: {app: neon, component: storage-controller-db}
+spec:
+  hostNetwork: true
+  restartPolicy: Always
+  securityContext: {runAsUser: 1001, runAsGroup: 1001}
+  containers:
+    - name: postgres
+      image: neonhost/rootfs:1
+      imagePullPolicy: IfNotPresent
+      command: ["/data1/neon1711/pg_install/v17/bin/postgres"]
+      args: ["-D", "/data1/neon-bench/.neon/storage_controller_db"]
+      volumeMounts: [{name: data1, mountPath: /data1}]
+  volumes:
+    - name: data1
+      hostPath: {path: /data1, type: Directory}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: neon-controller
+  namespace: neon
+  labels: {app: neon, component: storage-controller}
+spec:
+  hostNetwork: true
+  restartPolicy: Always
+  securityContext: {runAsUser: 1001, runAsGroup: 1001}
+  containers:
+    - name: controller
+      image: neonhost/rootfs:1
+      imagePullPolicy: IfNotPresent
+      command: ["/data1/neon1711/target/release/storage_controller"]
+      args:
+        - "--dev"
+        - "--database-url"
+        - "postgresql://localhost:1235/storage_controller"
+        - "--max-offline-interval"
+        - "10s"
+        - "--max-warming-up-interval"
+        - "30s"
+        - "--heartbeat-interval"
+        - "1s"
+        - "--address-for-peers"
+        - "http://127.0.0.1:1234/"
+        - "--listen"
+        - "127.0.0.1:1234"
+        - "--use-local-compute-notifications"
+        - "--neon-local-repo-dir=/data1/neon-bench/.neon"
+        - "--timelines-onto-safekeepers"
+        - "--timeline-safekeeper-count=1"
+      volumeMounts: [{name: data1, mountPath: /data1}]
+  volumes:
+    - name: data1
+      hostPath: {path: /data1, type: Directory}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: neon-pageserver
+  namespace: neon
+  labels: {app: neon, component: pageserver}
+spec:
+  hostNetwork: true
+  restartPolicy: Always
+  securityContext: {runAsUser: 1001, runAsGroup: 1001}
+  containers:
+    - name: pageserver
+      image: neonhost/rootfs:1
+      imagePullPolicy: IfNotPresent
+      command: ["/data1/neon1711/target/release/pageserver"]
+      args: ["-D", "/data1/neon-bench/.neon/pageserver_1"]
+      volumeMounts:
+        - {name: data1, mountPath: /data1}
+        # The pageserver keeps a durable copy of every layer it holds locally, so
+        # the untouched neon_local config needs 2x the dataset.  Put that copy on
+        # the root disk (/ has ~950 GB free) and keep the read path on /data1:
+        #   local layers   -> /data1/neon-bench/.neon/pageserver_1  (network volume)
+        #   remote layers  -> /var/lib/neon-remote/pageserver       (root disk)
+        - {name: remote, mountPath: /var/lib/neon-remote}
+  volumes:
+    - name: data1
+      hostPath: {path: /data1, type: Directory}
+    - name: remote
+      hostPath: {path: /var/lib/neon-remote, type: DirectoryOrCreate}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: neon-safekeeper
+  namespace: neon
+  labels: {app: neon, component: safekeeper}
+spec:
+  hostNetwork: true
+  restartPolicy: Always
+  securityContext: {runAsUser: 1001, runAsGroup: 1001}
+  containers:
+    - name: safekeeper
+      image: neonhost/rootfs:1
+      imagePullPolicy: IfNotPresent
+      command: ["/data1/neon1711/target/release/safekeeper"]
+      args:
+        - "-D"
+        - "/data1/neon-bench/.neon/safekeepers/sk1"
+        - "--id"
+        - "1"
+        - "--listen-pg"
+        - "127.0.0.1:5454"
+        - "--listen-http"
+        - "127.0.0.1:7676"
+        - "--availability-zone"
+        - "sk-1"
+        - "--broker-endpoint"
+        - "http://127.0.0.1:50051/"
+      volumeMounts: [{name: data1, mountPath: /data1}]
+  volumes:
+    - name: data1
+      hostPath: {path: /data1, type: Directory}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: neon-compute-main
+  namespace: neon
+  labels: {app: neon, component: compute}
+spec:
+  hostNetwork: true
+  restartPolicy: Always
+  securityContext: {runAsUser: 1001, runAsGroup: 1001}
+  containers:
+    - name: compute
+      image: neonhost/rootfs:1
+      imagePullPolicy: IfNotPresent
+      command: ["/data1/neon1711/target/release/compute_ctl"]
+      args:
+        - "--external-http-port"
+        - "55435"
+        - "--internal-http-port"
+        - "55436"
+        - "--pgdata"
+        - "/data1/neon-bench/.neon/endpoints/main/pgdata"
+        - "--connstr"
+        - "postgresql://cloud_admin@127.0.0.1:55432/postgres"
+        - "--config"
+        - "/data1/neon-bench/.neon/endpoints/main/config.json"
+        - "--pgbin"
+        - "/data1/neon-bench/pg_install/v17/bin/postgres"
+        - "--compute-id"
+        - "main"
+      volumeMounts: [{name: data1, mountPath: /data1}]
+  volumes:
+    - name: data1
+      hostPath: {path: /data1, type: Directory}
