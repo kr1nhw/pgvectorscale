@@ -767,18 +767,34 @@ pub unsafe fn insert_entry(
 /// it is given.  Blocks past the current end (a tid whose row was removed by a
 /// rewrite) are skipped for the same reason.
 pub unsafe fn prefetch_heap_tids(index: &PgRelation, tids: impl Iterator<Item = ItemPointer>) {
-    let heap_rel = pg_sys::table_open(
-        (*(*index.as_ptr()).rd_index).indrelid,
-        pg_sys::AccessShareLock as pg_sys::LOCKMODE,
-    );
-    let nblocks =
-        pg_sys::RelationGetNumberOfBlocksInFork(heap_rel, pg_sys::ForkNumber::MAIN_FORKNUM);
-    for tid in tids {
-        if tid.is_valid() && tid.block_number < nblocks {
-            pg_sys::PrefetchBuffer(heap_rel, pg_sys::ForkNumber::MAIN_FORKNUM, tid.block_number);
-        }
+    // Neon's storage layer keeps its own local file cache and its prefetch path
+    // does not carry the per-page LSN bookkeeping the shared-buffer machinery
+    // expects: prefetching there panics the background writer
+    // ("[NEON_SMGR] Page N of relation ... is evicted with zero LSN").  The
+    // rerank still reads through the buffer manager, just without read-ahead.
+    #[cfg(feature = "neon")]
+    {
+        let _ = (index, tids);
     }
-    pg_sys::table_close(heap_rel, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+    #[cfg(not(feature = "neon"))]
+    {
+        let heap_rel = pg_sys::table_open(
+            (*(*index.as_ptr()).rd_index).indrelid,
+            pg_sys::AccessShareLock as pg_sys::LOCKMODE,
+        );
+        let nblocks =
+            pg_sys::RelationGetNumberOfBlocksInFork(heap_rel, pg_sys::ForkNumber::MAIN_FORKNUM);
+        for tid in tids {
+            if tid.is_valid() && tid.block_number < nblocks {
+                pg_sys::PrefetchBuffer(
+                    heap_rel,
+                    pg_sys::ForkNumber::MAIN_FORKNUM,
+                    tid.block_number,
+                );
+            }
+        }
+        pg_sys::table_close(heap_rel, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+    }
 }
 
 pub unsafe fn fetch_heap_vector(
