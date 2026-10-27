@@ -85,6 +85,34 @@ pageserver ~30 %). There is no parallel build for this AM, and the rerank prefet
 helper is compiled out under the `neon` feature, so the heap scan pays one page
 service round trip per block.
 
+### First attempt: the index was built, then it aborted the compute
+
+The first 1B build finished at 13:40 (7 h 16 m, 32 GB, `indisvalid = t`) and the
+recall benchmark started — and at the first checkpoint afterwards the compute died:
+
+```text
+PANIC:  [NEON_SMGR] Page 4206465 of relation 1663/16384/24578.0 is evicted with zero LSN
+LOG:    checkpointer process (PID 57) was terminated by signal 6: Aborted
+```
+
+Page 4,206,465 is the last page of the 32 GB index: its pages had never been given
+LSNs, so they were never durable. After the crash the index read back as garbage
+(`hnswsq index is not valid (bad magic)`). Two defects, both fixed in `2cff8d6`:
+
+* `neon_build.rs` — the helper that runs a build inside Neon's
+  `smgr_{start,finish_phase_1,end}_unlogged_build` hooks — was **untracked**, and
+  `mod neon_build;` only arrived in a later commit, so the deployed artifact had
+  neither. The unlogged-build path the file documents was never executed here.
+* With it wired in, the page count was taken *after* phase 1, where Neon's
+  `smgrnblocks()` answers from its relsize cache instead of the local file; the
+  logging range therefore stopped short of the tail.
+
+The fix takes the count with `smgrnblocks()` **before** phase 1 ends, logs that
+range, logs any late tail as a second range, and raises an ERROR if pages remain —
+so a zero-LSN index fails the build instead of aborting the compute hours later.
+Validated at 10M rows (`validate-neon-build-fix.sh`): build 152 s, two forced
+checkpoints survive, index scans and returns the query row at distance 0.
+
 ## Recall
 
 Ground truth: `gt_1b`, 200 queries × top-100 exact neighbours computed by brute
