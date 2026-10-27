@@ -1429,8 +1429,30 @@ unsafe fn build_index(
 }
 
 /// `hnswbuild` (hnswbuild.c).
+///
+/// On Neon the whole build runs inside the fork's unlogged-build hooks: the
+/// pages written here are not handed to walredo individually, and without the
+/// hooks they keep LSN 0 and abort the next checkpoint
+/// (`[NEON_SMGR] Page N ... is evicted with zero LSN`).
 #[pg_guard]
 pub unsafe extern "C-unwind" fn ambuild(
+    heap: pg_sys::Relation,
+    index: pg_sys::Relation,
+    index_info: *mut pg_sys::IndexInfo,
+) -> *mut pg_sys::IndexBuildResult {
+    #[cfg(feature = "neon")]
+    {
+        return crate::access_method::neon_build::with_unlogged_build(index, || {
+            ambuild_body(heap, index, index_info)
+        });
+    }
+    #[cfg(not(feature = "neon"))]
+    {
+        ambuild_body(heap, index, index_info)
+    }
+}
+
+unsafe fn ambuild_body(
     heap: pg_sys::Relation,
     index: pg_sys::Relation,
     index_info: *mut pg_sys::IndexInfo,

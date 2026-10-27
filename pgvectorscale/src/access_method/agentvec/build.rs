@@ -79,8 +79,30 @@ unsafe fn return_finish(
 /// `num_lists x SEGMENT_ENTRIES`).  The HNSW HOT path is only for live
 /// inserts (`aminsert`), whose sealed segments the maintenance worker
 /// later converts into further WARM segments.
+/// On Neon the whole build runs inside the fork's unlogged-build hooks. The
+/// bulk payload, the meta page, the directory and the router all write whole
+/// pages straight to the relation; without the hooks those pages keep LSN 0 and
+/// the next checkpoint aborts the compute
+/// (`[NEON_SMGR] Page N ... is evicted with zero LSN`).
 #[pg_guard]
 pub unsafe extern "C-unwind" fn ambuild(
+    heap: pg_sys::Relation,
+    index: pg_sys::Relation,
+    index_info: *mut pg_sys::IndexInfo,
+) -> *mut pg_sys::IndexBuildResult {
+    #[cfg(feature = "neon")]
+    {
+        return crate::access_method::neon_build::with_unlogged_build(index, || {
+            ambuild_body(heap, index, index_info)
+        });
+    }
+    #[cfg(not(feature = "neon"))]
+    {
+        ambuild_body(heap, index, index_info)
+    }
+}
+
+unsafe fn ambuild_body(
     heap: pg_sys::Relation,
     index: pg_sys::Relation,
     index_info: *mut pg_sys::IndexInfo,

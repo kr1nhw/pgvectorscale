@@ -12,6 +12,7 @@ pub mod hnswsq;
 pub mod ivf;
 mod labels;
 mod meta_page;
+mod neon_build;
 mod node;
 pub mod options;
 pub mod pg_vector;

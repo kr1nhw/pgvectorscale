@@ -74,8 +74,16 @@ contention.
 | metric | value |
 |---|---|
 | parameters | `ivf_lists=2000, rabitq_bits=1, hot_segment_max_rows=50000, search_candidates=8000, ivf_probes=256` |
-| wall clock | — |
+| heap to scan | 71,597,758 blocks (= the 546 GB table) |
+| scan rate | 2.5k–3.7k blocks/s (~1.3–1.9 GB/s of *page* requests, ~20–30 MB/s of payload) |
+| wall clock | — (started 06:24; two heap passes: a centroid pass of ~1 h 50 m, then the build pass) |
 | size | — |
+
+The build is single-backend and read-latency bound on the pageserver (~0.3 ms per
+8 KB page fetched through the compute), not CPU bound (builder ~15 % of one core,
+pageserver ~30 %). There is no parallel build for this AM, and the rerank prefetch
+helper is compiled out under the `neon` feature, so the heap scan pays one page
+service round trip per block.
 
 ## Recall
 
