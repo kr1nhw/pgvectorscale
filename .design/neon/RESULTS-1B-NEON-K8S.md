@@ -22,6 +22,20 @@ index living in **Neon's storage architecture** instead of PostgreSQL heap files
 Deployment recipe: [`../scripts/k8s-121/README.md`](../scripts/k8s-121/README.md)
 (manifests, image, loader, benchmark harness).
 
+## Deployment facts (as measured, 27 Oct 2026)
+
+| item | value |
+|---|---|
+| node | `ecs-596a` — Huawei Cloud EulerOS 2.0, 32 vCPU, 121 GB RAM, kernel 5.10 |
+| cluster | single-node k3s `v1.29.10+k3s1`, containerd 1.7.22 |
+| pods (namespace `neon`) | `neon-compute-main`, `neon-pageserver`, `neon-safekeeper`, `neon-broker`, `neon-controller`, `neon-controller-db` — all `hostNetwork` + `hostPath /data1` |
+| image | `docker.io/neonhost/rootfs:1` (2.6 GiB) — a snapshot of the host userland (`/usr`, `/etc`) imported straight into containerd, so no registry access is needed and the host's own Neon binaries run with the host's glibc |
+| PostgreSQL | 17.5 (Neon fork), `:55432`, database `krbench` |
+| extension | this branch, `vectorscale 0.9.0`, built with `--features "pg17 build_parallel neon pgrx/unsafe-postgres"` (ABI `Neon Postgres`, `neon_feature = true`) |
+| table | `items_1b`, 1,000,319,869 rows, 578 GB |
+| index | `items_1b_av`, 32 GB, `ivf_lists=2000, rabitq_bits=1, hot_segment_max_rows=50000, search_candidates=8000, ivf_probes=256` |
+| pageserver on disk | 541 GB local layers (`/data1`) + 755 GB durable copy (`/`) |
+
 ## Compute settings
 
 | setting | value |
