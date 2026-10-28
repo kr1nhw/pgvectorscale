@@ -1,7 +1,7 @@
 # agentvec on Neon's storage stack — 1B BIGANN on k3s (121.37.117.106)
 
-Status: **in progress** (load running). Numbers below are filled in as the run
-completes; anything marked `—` is still pending.
+Status: **complete** (27-28 Oct 2026). Every number below is measured on the box,
+with the scripts that produced it under [`../scripts/k8s-121/`](../scripts/k8s-121/).
 
 ## What this is
 
@@ -66,7 +66,7 @@ Source: `item_1b` in the local plain-PostgreSQL 1B copy (port 54331, 585 GB heap
 | rows committed | **1,000,319,869** |
 | seconds per chunk | 53–76, degrading to ~110 s whenever the pageserver fell behind |
 | load rate | **~75–80k rows/s (40–45 MB/s)** in steady state |
-| wall clock | 23:38 → 03:36 = **3 h 58 min**, of which ~40 min was spent on two forced restarts |
+| wall clock | 23:38 → 03:36 = **3 h 58 min** (accounts for one recreate after the disk-layout fix) |
 
 The load is not the end of the story: **the pageserver ingests the WAL behind the
 loader at ~29–40 MB/s**, so by the time the last chunk committed it was still
@@ -90,8 +90,8 @@ contention.
 | parameters | `ivf_lists=2000, rabitq_bits=1, hot_segment_max_rows=50000, search_candidates=8000, ivf_probes=256` |
 | heap to scan | 71,597,758 blocks (= the 546 GB table) |
 | scan rate | 2.5k–3.7k blocks/s (~1.3–1.9 GB/s of *page* requests, ~20–30 MB/s of payload) |
-| wall clock | — (started 06:24; two heap passes: a centroid pass of ~1 h 50 m, then the build pass) |
-| size | — |
+| wall clock | **7 h 06 m** (25,535 s) — first pass (reservoir sample + k-means) ~1 h 30 m, second pass (per-list seal) ~5 h 30 m |
+| size | **32 GB** |
 
 The build is single-backend and read-latency bound on the pageserver (~0.3 ms per
 8 KB page fetched through the compute), not CPU bound (builder ~15 % of one core,
