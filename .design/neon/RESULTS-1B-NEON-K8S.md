@@ -167,6 +167,66 @@ costs 30-60 s, so even C=8 completes only a handful of transactions.)
 
 Plain-PostgreSQL reference: 1.79 QPS at C=1, saturating at ~3.4 QPS from C=8.
 
+## Cache levels under two workloads
+
+The pageserver was instrumented (`scripts/k8s-121/pageserver-cache-monitor.patch`,
+`vsc_mon.rs`) with per-level counters labelled by `task_kind`, so the compute's
+reads (`PageRequestHandler`) can be told apart from background compaction. Only
+the pageserver was rebuilt and its pod restarted — the compute was left alone, so
+the 1B table and index are the same ones measured above.
+
+Levels: L0 PostgreSQL shared buffers, L1 compute local file cache
+(`neon_get_lfc_stats()`), L2 pageserver page cache, L3 layer visits during
+reconstruction, L4 remote-storage fetches. Workloads are delimited by scraping
+before/after (`scripts/k8s-121/cache-levels.sh`, `cache-levels-report.py`).
+
+**Workload 1 — vector search only** (8 previously untouched queries, 378 s)
+
+| level | hits | misses | hit rate |
+|---|---|---|---|
+| L0 shared_buffers (heap) | 6,738 | 57,342 | 10.5 % |
+| L1 compute LFC | 1,413,060 | 3,103,535 | 31.3 % |
+| L2 pageserver page cache | 1,047,709 | 116,690 | **90.0 %** |
+| L3 layer reads (visits) | — | 882,744 | — |
+| L4 remote-storage fetches | — | 0 | — |
+
+**Workload 2 — search interleaved with inserts** (8 queries + 16 inserts, 290 s)
+
+| level | hits | misses | hit rate |
+|---|---|---|---|
+| L0 shared_buffers (heap) | 3,309 | 60,864 | 5.2 % |
+| L1 compute LFC | 2,241,400 | 2,240,117 | 50.0 % |
+| L2 pageserver page cache | 1,069,448 | 112,476 | **90.5 %** |
+| L3 layer reads (visits) | — | 838,521 | — |
+| L4 remote-storage fetches | — | 0 | — |
+
+What the levels say:
+
+* **L1 misses equal L2 requests exactly** (3,103,535 = 3,103,535, and
+  2,240,117 = 2,240,117), which is the cross-check that both counters count the
+  same thing and that nothing in the compute reads past the LFC.
+* **The pageserver page cache is what saves this workload**: 90 % of the pages
+  the compute asks for are already in the pageserver's memory, because a probed
+  IVF list re-reads the same payload pages across queries. Only ~117k lookups per
+  workload window ever reach a layer.
+* **One page-cache miss costs 7.5 layer visits** (882,744 / 116,690 and
+  838,521 / 112,476). The load and index build produced a stack of small delta
+  layers that compaction has not fully merged, so a single 8 KB page has to be
+  reconstructed through ~7.5 delta layers. They are cheap — p50 2 µs, p90 50 µs,
+  p99 1 ms, mean 47-66 µs — because they are served from the OS page cache, but
+  the stack is why a cold page is expensive and why L2 is the level worth growing.
+* **L4 is zero**: nothing is being fetched from the durable copy, so on this box
+  the remote layer is pure overhead (866 GB of `/`) rather than a source of
+  misses.
+* **L0 is the thinnest level** (5-10 %): 8 GB of shared buffers against a 546 GB
+  table; the local file cache behind it is 48 GB for ~578 GB of relation data, so
+  roughly a third of the compute's page reads survive there and the rest pay a
+  page-service round trip.
+
+The inserts do not change the layer structure of the cache behaviour: the mixed
+workload hits a *better* LFC rate (50 % vs 31 %) because its working set overlaps
+more between statements, while the pageserver-side rates are within a point.
+
 ## What the numbers mean
 
 | | plain PostgreSQL (1B, same box) | Neon-on-k3s (this run) | ratio |

@@ -1,0 +1,76 @@
+--- a/pageserver/src/lib.rs
++++ b/pageserver/src/lib.rs
+@@ -32,6 +32,7 @@
+ pub mod task_mgr;
+ pub mod tenant;
+ pub mod utilization;
++pub mod vsc_mon;
+ pub mod virtual_file;
+ pub mod walingest;
+ pub mod walredo;
+--- a/pageserver/src/page_cache.rs
++++ b/pageserver/src/page_cache.rs
+@@ -435,6 +435,7 @@
+                 debug_assert!(permit.is_none());
+                 if is_first_iteration {
+                     hit.inc();
++                    crate::vsc_mon::pc_hit(ctx.task_kind().into());
+                 }
+                 return Ok(ReadBufResult::Found(read_guard));
+             }
+@@ -475,6 +476,7 @@
+                 "we hold a write lock, so, no one else should have a permit"
+             );
+ 
++            crate::vsc_mon::pc_miss(ctx.task_kind().into());
+             return Ok(ReadBufResult::NotFound(PageWriteGuard {
+                 state: PageWriteGuardState::Invalid {
+                     _permit: permit.take().unwrap(),
+--- a/pageserver/src/pgdatadir_mapping.rs
++++ b/pageserver/src/pgdatadir_mapping.rs
+@@ -320,6 +320,7 @@
+ 
+         let mut slots_filled = 0;
+         let page_count = pages.len();
++        crate::vsc_mon::page_requested(ctx.task_kind().into(), page_count as u64);
+ 
+         // Would be nice to use smallvec here but it doesn't provide the spare_capacity_mut() API.
+         let mut result = Vec::with_capacity(pages.len());
+--- a/pageserver/src/tenant/storage_layer/layer.rs
++++ b/pageserver/src/tenant/storage_layer/layer.rs
+@@ -326,6 +326,10 @@
+         reconstruct_data: &mut ValuesReconstructState,
+         ctx: &RequestContext,
+     ) -> Result<(), GetVectoredError> {
++        // vsc_mon: this visit is L3 (a layer read) unless the layer had been
++        // evicted, in which case it also costs an L4 remote-storage fetch.
++        let vsc_was_resident = self.0.inner.get().and_then(|rowe| rowe.get()).is_some();
++        let vsc_started = std::time::Instant::now();
+         let downloaded = {
+             let ctx = RequestContextBuilder::from(ctx)
+                 .perf_span(|crnt_perf_span| {
+@@ -366,7 +370,7 @@
+             })
+             .attached_child();
+ 
+-        downloaded
++        let vsc_result = downloaded
+             .get_values_reconstruct_data(this, keyspace, lsn_range, reconstruct_data, &ctx)
+             .instrument(tracing::debug_span!("get_values_reconstruct_data", layer=%self))
+             .maybe_perf_instrument(&ctx, |crnt_perf_span| crnt_perf_span.clone())
+@@ -376,7 +380,14 @@
+                     err.context(format!("get_values_reconstruct_data for layer {self}")),
+                 ),
+                 err => err,
+-            })
++            });
++
++        crate::vsc_mon::layer_visit(
++            ctx.task_kind().into(),
++            !vsc_was_resident,
++            vsc_started.elapsed().as_secs_f64(),
++        );
++        vsc_result
+     }
+ 
+     /// Download the layer if evicted.
