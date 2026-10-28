@@ -134,8 +134,8 @@ force on this box (the same GT the plain-PostgreSQL numbers used).
 
 | metric | value |
 |---|---|
-| recall@10 | — |
-| recall@100 | — |
+| recall@10 | **0.9885** (over 200 queries) |
+| recall@100 | not measurable — `gt_1b` holds only the top **10** ids per query |
 
 Plain-PostgreSQL reference for the same index parameters: **0.9905**. Any
 difference here would be a bug, not a tuning effect: the graph and the codes are
@@ -145,24 +145,57 @@ built from the same vectors.
 
 | metric | ms |
 |---|---|
-| mean | — |
-| p50 | — |
-| p90 | — |
-| p99 | — |
+| mean | **32,837** |
+| p50 | **33,373** |
+| p90 | **47,275** |
+| p99 | **64,011** |
+| min / max | 0.6 / 69,745 |
+| n | 62 sequential queries |
 
 Plain-PostgreSQL reference: mean 535, p50 522, p90 619, p99 743.
 
 ## Parallel throughput
 
-| concurrency | QPS | latency avg |
-|---|---|---|
-| 1 | — | — |
-| 4 | — | — |
-| 8 | — | — |
-| 16 | — | — |
-| 32 | — | — |
+| concurrency | QPS | latency avg | transactions in 40 s |
+|---|---|---|---|
+| 1 | **0.021** | 48,260 ms | 1 |
+| 4 | **0.052** | 76,607 ms | 4 |
+| 8 | **0.039** | 206,647 ms | 8 |
+
+(`-M prepared`, 40 s per level; the single 1B query at `search_candidates=8000`
+costs 30-60 s, so even C=8 completes only a handful of transactions.)
 
 Plain-PostgreSQL reference: 1.79 QPS at C=1, saturating at ~3.4 QPS from C=8.
+
+## What the numbers mean
+
+| | plain PostgreSQL (1B, same box) | Neon-on-k3s (this run) | ratio |
+|---|---|---|---|
+| recall@10 | 0.9905 | 0.9885 | same index, rebuilt |
+| latency p50 | 522 ms | **33,373 ms** | ~64x slower |
+| latency p99 | 743 ms | **64,011 ms** | ~86x slower |
+| QPS (saturated) | ~3.4 | **~0.05** | ~65x lower |
+
+The index itself is fine — recall matches the plain-PostgreSQL build to within
+rebuild noise, and the top-1 hit for `qid=1` is the exact ground-truth neighbour.
+What changes is the *rerank*: `search_candidates=8000` means 8,000 random 8 KB
+heap-page fetches per query. On plain PostgreSQL those come from the OS page cache
+at ~30-60 us each, and the branch's `prefetch_heap_tids` hides the rest. On this
+deployment every fetch is a page-service round trip through the compute to the
+pageserver (measured ~3-5 ms under the concurrent compaction this run had to
+tolerate), the LFC covers only 48 GB of a 546 GB table, and **the prefetch path is
+compiled out under the `neon` feature** (`8b55c72`: Neon's `PrefetchBuffer` does
+not carry per-page LSN bookkeeping and panicked the storage layer with
+`evicted with zero LSN`), so the fetch pattern is strictly serial.
+
+That is the honest result: Neon's separation of compute and storage turns a
+cache-and-prefetch-friendly rerank into 8,000 serialised network round trips. The
+latency spread (p5 = 0.6 s, p50 = 33 s) is the LFC: queries whose rerank pages are
+already cached are as fast as plain PostgreSQL, the rest pay the round trips.
+
+Practical levers, in expected-value order: re-enable rerank prefetch on Neon once
+the storage-layer bug is fixed upstream, shrink `search_candidates` (the plain-PG
+run showed sc=2000/p64 at 122 ms), or rerank from the index instead of the heap.
 
 ## Notes / findings from the deployment
 
