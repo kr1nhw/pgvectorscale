@@ -200,6 +200,17 @@ before/after (`scripts/k8s-121/cache-levels.sh`, `cache-levels-report.py`).
 | L3 layer reads (visits) | — | 838,521 | — |
 | L4 remote-storage fetches | — | 0 | — |
 
+**Workload 1b — the same search, warm** (8 queries already run before, 190 s:
+23.8 s/query vs 47 s cold)
+
+| level | hits | misses | hit rate |
+|---|---|---|---|
+| L0 shared_buffers (heap) | 64,208 | 0 | **100 %** |
+| L1 compute LFC | 3,100,012 | 1,743,318 | 64.0 % |
+| L2 pageserver page cache | 679,771 | 5,356 | **99.2 %** |
+| L3 layer reads (visits) | — | 509,127 | — |
+| L4 remote-storage fetches | — | 0 | — |
+
 What the levels say:
 
 * **L1 misses equal L2 requests exactly** (3,103,535 = 3,103,535, and
@@ -218,10 +229,12 @@ What the levels say:
 * **L4 is zero**: nothing is being fetched from the durable copy, so on this box
   the remote layer is pure overhead (866 GB of `/`) rather than a source of
   misses.
-* **L0 is the thinnest level** (5-10 %): 8 GB of shared buffers against a 546 GB
-  table; the local file cache behind it is 48 GB for ~578 GB of relation data, so
-  roughly a third of the compute's page reads survive there and the rest pay a
-  page-service round trip.
+* **L0 is the thinnest level** on cold queries (5-10 %): 8 GB of shared buffers
+  against a 546 GB table; the local file cache behind it is 48 GB for ~578 GB of
+  relation data, so roughly a third of the compute's page reads survive there and
+  the rest pay a page-service round trip. Re-running the same queries takes L0 to
+  100 % and L2 to 99.2 %, halves the wall clock (47 s -> 24 s per query) and
+  drops layer-read latency from 47-66 us to 6 us mean.
 
 The inserts do not change the layer structure of the cache behaviour: the mixed
 workload hits a *better* LFC rate (50 % vs 31 %) because its working set overlaps
