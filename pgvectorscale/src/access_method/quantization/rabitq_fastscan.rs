@@ -9,9 +9,30 @@
 //! stored *transposed*: batched by 32 rows, chunk-major, two rows per byte.
 //! One 16-entry table lookup then serves 16 rows at once.  The f32 table is
 //! quantized to u8 and the per-row sums dequantized affinely.
+//!
+//! # Sum width
+//!
+//! A row's sum is `Σ 2·code_len` table lookups of values in `0..=255`, i.e. up
+//! to `510·code_len` = `63.75·dim` — which exceeds `u16::MAX` once the padded
+//! dimension passes 1024 (1024-d lands on 65 280, 99.6 % of the u16 range, and
+//! 1536-d/3072-d embeddings pad to 2048/4096 and overflow outright).  The sums
+//! are therefore `u32`.  The SIMD kernels still accumulate in u16 lanes
+//! (which is what makes the 16-entry lookup trick pay off) but widen and reset
+//! them every [`GROUP_CHUNKS`] chunks, so a lane never wraps.  A 1024-d 1-bit
+//! code is 128 chunks (one group), a 3072-d one is 512 chunks (four).
 
 /// Rows processed per transposed batch.
 pub const BATCH_SIZE: usize = 32;
+
+/// Chunks a SIMD kernel accumulates into u16 lanes before widening into the
+/// u32 sums.
+///
+/// Both nibble planes of a chunk are summed into the same u16 lane before the
+/// widen, so one chunk contributes at most `2·255 = 510` to a row: 128 chunks
+/// (65 280) is the largest group that cannot wrap.  It is also the point at
+/// which the per-lane "two rows packed into one u16" trick stays lossless (the
+/// even-byte total must stay below `u16::MAX` too — see [`sum_batch_scalar`]).
+pub const GROUP_CHUNKS: usize = 128;
 
 /// Maps a byte position (0..16) in a transposed chunk to the row index whose
 /// code occupies that byte's low nibble (the +16 row is in the high nibble).
@@ -96,11 +117,11 @@ pub fn untranspose_1bit(transposed: &[u8], n_rows: usize, code_len: usize) -> Ve
 ///
 /// With `full_dot = a_full·sum + b_full`, the lower-bounded estimate is
 /// `(a_full·scale·sum + b_full·scale + sum_of_x2 + rq_sum − margin_factor·rq_margin).max(0)`.
-/// `sums` is `n` u16 FastScan sums; `scales`/`sx2`/`mf` are the per-entry
+/// `sums` is `n` u32 FastScan sums; `scales`/`sx2`/`mf` are the per-entry
 /// precomputed factors; `out` receives `n` estimates.
 #[inline]
 pub fn estimate_batch(
-    sums: &[u16],
+    sums: &[u32],
     scales: &[f32],
     sx2: &[f32],
     mf: &[f32],
@@ -140,7 +161,7 @@ pub fn estimate_batch(
 
 #[inline]
 fn estimate_batch_scalar(
-    sums: &[u16],
+    sums: &[u32],
     scales: &[f32],
     sx2: &[f32],
     mf: &[f32],
@@ -174,7 +195,7 @@ fn estimate_batch_scalar(
 /// values; `sums` and `out` must hold at least `n` elements.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn estimate_batch_raw(
-    sums: &[u16],
+    sums: &[u32],
     scales: *const u8,
     sx2: *const u8,
     mf: *const u8,
@@ -215,7 +236,7 @@ unsafe fn f32_at(ptr: *const u8, i: usize) -> f32 {
 /// Scalar reference for [`estimate_batch_raw`].
 #[allow(clippy::too_many_arguments)]
 unsafe fn estimate_batch_raw_scalar(
-    sums: &[u16],
+    sums: &[u32],
     scales: *const u8,
     sx2: *const u8,
     mf: *const u8,
@@ -243,7 +264,7 @@ unsafe fn estimate_batch_raw_scalar(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn estimate_batch_raw_avx2(
-    sums: &[u16],
+    sums: &[u32],
     scales: *const u8,
     sx2: *const u8,
     mf: *const u8,
@@ -263,9 +284,7 @@ unsafe fn estimate_batch_raw_avx2(
     let mut min_v = _mm256_set1_ps(f32::INFINITY);
     let mut i = 0;
     while i + 8 <= n {
-        let sums_v = _mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(_mm_loadu_si128(
-            sums.as_ptr().add(i) as *const __m128i,
-        )));
+        let sums_v = _mm256_cvtepi32_ps(_mm256_loadu_si256(sums.as_ptr().add(i) as *const __m256i));
         let scale_v = _mm256_loadu_ps(scales.add(i * 4) as *const f32);
         let sx2_v = _mm256_loadu_ps(sx2.add(i * 4) as *const f32);
         let mf_v = _mm256_loadu_ps(mf.add(i * 4) as *const f32);
@@ -304,7 +323,7 @@ unsafe fn estimate_batch_raw_avx2(
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn estimate_batch_raw_neon(
-    sums: &[u16],
+    sums: &[u32],
     scales: *const u8,
     sx2: *const u8,
     mf: *const u8,
@@ -324,7 +343,7 @@ unsafe fn estimate_batch_raw_neon(
     let mut min_v = vdupq_n_f32(f32::INFINITY);
     let mut i = 0;
     while i + 4 <= n {
-        let sums_v = vcvtq_f32_u32(vmovl_u16(vld1_u16(sums.as_ptr().add(i))));
+        let sums_v = vcvtq_f32_u32(vld1q_u32(sums.as_ptr().add(i)));
         // NEON loads tolerate unaligned addresses, which is what the packed
         // SoA regions provide.
         let scale_v = vld1q_f32(scales.add(i * 4) as *const f32);
@@ -363,7 +382,7 @@ unsafe fn estimate_batch_raw_neon(
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn estimate_batch_neon(
-    sums: &[u16],
+    sums: &[u32],
     scales: &[f32],
     sx2: &[f32],
     mf: &[f32],
@@ -382,7 +401,7 @@ unsafe fn estimate_batch_neon(
     let zero = vdupq_n_f32(0.0);
     let mut i = 0;
     while i + 4 <= n {
-        let sums_v = vcvtq_f32_u32(vmovl_u16(vld1_u16(sums.as_ptr().add(i))));
+        let sums_v = vcvtq_f32_u32(vld1q_u32(sums.as_ptr().add(i)));
         let scale_v = vld1q_f32(scales.as_ptr().add(i));
         let sx2_v = vld1q_f32(sx2.as_ptr().add(i));
         let mf_v = vld1q_f32(mf.as_ptr().add(i));
@@ -410,7 +429,7 @@ unsafe fn estimate_batch_neon(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn estimate_batch_avx2(
-    sums: &[u16],
+    sums: &[u32],
     scales: &[f32],
     sx2: &[f32],
     mf: &[f32],
@@ -429,9 +448,7 @@ unsafe fn estimate_batch_avx2(
     let zero = _mm256_setzero_ps();
     let mut i = 0;
     while i + 8 <= n {
-        let sums_v = _mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(_mm_loadu_si128(
-            sums.as_ptr().add(i) as *const __m128i,
-        )));
+        let sums_v = _mm256_cvtepi32_ps(_mm256_loadu_si256(sums.as_ptr().add(i) as *const __m256i));
         let scale_v = _mm256_loadu_ps(scales.as_ptr().add(i));
         let sx2_v = _mm256_loadu_ps(sx2.as_ptr().add(i));
         let mf_v = _mm256_loadu_ps(mf.as_ptr().add(i));
@@ -465,8 +482,8 @@ unsafe fn estimate_batch_avx2(
 /// overflow that `2·sum0 + sum1` would hit at very high dimensions.
 #[inline]
 pub fn estimate_batch_2bit(
-    sums0: &[u16],
-    sums1: &[u16],
+    sums0: &[u32],
+    sums1: &[u32],
     scales: &[f32],
     sx2: &[f32],
     mf: &[f32],
@@ -506,8 +523,8 @@ pub fn estimate_batch_2bit(
 
 #[inline]
 fn estimate_batch_2bit_scalar(
-    sums0: &[u16],
-    sums1: &[u16],
+    sums0: &[u32],
+    sums1: &[u32],
     scales: &[f32],
     sx2: &[f32],
     mf: &[f32],
@@ -519,7 +536,7 @@ fn estimate_batch_2bit_scalar(
     n: usize,
 ) {
     for i in 0..n {
-        let s = (2 * sums0[i] as u32 + sums1[i] as u32) as f32;
+        let s = (2 * sums0[i] + sums1[i]) as f32;
         let dot = s * a2 + b2;
         out[i] = (dot * scales[i] + rq_sum + sx2[i] - mf[i] * rq_margin).max(0.0);
     }
@@ -528,8 +545,8 @@ fn estimate_batch_2bit_scalar(
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
 unsafe fn estimate_batch_2bit_neon(
-    sums0: &[u16],
-    sums1: &[u16],
+    sums0: &[u32],
+    sums1: &[u32],
     scales: &[f32],
     sx2: &[f32],
     mf: &[f32],
@@ -548,8 +565,8 @@ unsafe fn estimate_batch_2bit_neon(
     let zero = vdupq_n_f32(0.0);
     let mut i = 0;
     while i + 4 <= n {
-        let s0_32 = vmovl_u16(vld1_u16(sums0.as_ptr().add(i)));
-        let s1_32 = vmovl_u16(vld1_u16(sums1.as_ptr().add(i)));
+        let s0_32 = vld1q_u32(sums0.as_ptr().add(i));
+        let s1_32 = vld1q_u32(sums1.as_ptr().add(i));
         let s_32 = vmlaq_n_u32(s1_32, s0_32, 2); // 2·sum0 + sum1 (u32)
         let s_f = vcvtq_f32_u32(s_32);
         let dot = vmlaq_n_f32(b2_v, s_f, a2);
@@ -580,8 +597,8 @@ unsafe fn estimate_batch_2bit_neon(
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn estimate_batch_2bit_avx2(
-    sums0: &[u16],
-    sums1: &[u16],
+    sums0: &[u32],
+    sums1: &[u32],
     scales: &[f32],
     sx2: &[f32],
     mf: &[f32],
@@ -601,12 +618,8 @@ unsafe fn estimate_batch_2bit_avx2(
     let zero = _mm256_setzero_ps();
     let mut i = 0;
     while i + 8 <= n {
-        let s0 = _mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(_mm_loadu_si128(
-            sums0.as_ptr().add(i) as *const __m128i,
-        )));
-        let s1 = _mm256_cvtepi32_ps(_mm256_cvtepu16_epi32(_mm_loadu_si128(
-            sums1.as_ptr().add(i) as *const __m128i,
-        )));
+        let s0 = _mm256_cvtepi32_ps(_mm256_loadu_si256(sums0.as_ptr().add(i) as *const __m256i));
+        let s1 = _mm256_cvtepi32_ps(_mm256_loadu_si256(sums1.as_ptr().add(i) as *const __m256i));
         let s = _mm256_fmadd_ps(s0, two, s1); // 2·sum0 + sum1
         let dot = _mm256_fmadd_ps(s, a2_v, b2_v);
         let scale_v = _mm256_loadu_ps(scales.as_ptr().add(i));
@@ -636,9 +649,9 @@ unsafe fn estimate_batch_2bit_avx2(
 /// Sum the quantized table for one 32-row transposed batch.
 ///
 /// `codes` is `code_len × 32` transposed bytes, `table` is the flat
-/// `code_len × 32` quantized table, `out` receives 32 u16 sums.  Returns 32.
+/// `code_len × 32` quantized table, `out` receives 32 u32 sums.  Returns 32.
 #[inline]
-pub fn sum_batch(codes: &[u8], code_len: usize, table: &[u8], out: &mut [u16]) -> usize {
+pub fn sum_batch(codes: &[u8], code_len: usize, table: &[u8], out: &mut [u32]) -> usize {
     debug_assert_eq!(codes.len(), code_len * BATCH_SIZE);
     debug_assert_eq!(table.len(), code_len * BATCH_SIZE);
     debug_assert!(out.len() >= BATCH_SIZE);
@@ -665,8 +678,10 @@ pub fn sum_batch(codes: &[u8], code_len: usize, table: &[u8], out: &mut [u16]) -
     BATCH_SIZE
 }
 
+/// Scalar reference for [`sum_batch`]: the exact u32 sum, no saturation and no
+/// wrap (a row's sum is bounded by `510·code_len ≤ 4.2e6`).
 #[inline]
-pub fn sum_batch_scalar(codes: &[u8], code_len: usize, table: &[u8], out: &mut [u16]) {
+pub fn sum_batch_scalar(codes: &[u8], code_len: usize, table: &[u8], out: &mut [u32]) {
     out[..BATCH_SIZE].fill(0);
     for c in 0..code_len {
         let block = &codes[c * BATCH_SIZE..(c + 1) * BATCH_SIZE];
@@ -679,109 +694,163 @@ pub fn sum_batch_scalar(codes: &[u8], code_len: usize, table: &[u8], out: &mut [
             let high_next = (block[j + 16] >> 4) as usize;
             let lo = PERM0[j];
             let hi = PERM0[j] + 16;
-            out[lo] = out[lo].saturating_add(current[low_cur] as u16 + next[low_next] as u16);
-            out[hi] = out[hi].saturating_add(current[high_cur] as u16 + next[high_next] as u16);
+            out[lo] += current[low_cur] as u32 + next[low_next] as u32;
+            out[hi] += current[high_cur] as u32 + next[high_next] as u32;
         }
     }
 }
 
 #[cfg(target_arch = "aarch64")]
 #[target_feature(enable = "neon")]
-unsafe fn sum_batch_neon(codes: &[u8], code_len: usize, table: &[u8], out: &mut [u16]) {
+unsafe fn sum_batch_neon(codes: &[u8], code_len: usize, table: &[u8], out: &mut [u32]) {
     use std::arch::aarch64::*;
 
     let low_mask = vdupq_n_u8(0x0f);
-    let mut acc0_lo = vdupq_n_u16(0);
-    let mut acc1_lo = vdupq_n_u16(0);
-    let mut acc2_lo = vdupq_n_u16(0);
-    let mut acc3_lo = vdupq_n_u16(0);
-    let mut acc0_hi = vdupq_n_u16(0);
-    let mut acc1_hi = vdupq_n_u16(0);
-    let mut acc2_hi = vdupq_n_u16(0);
-    let mut acc3_hi = vdupq_n_u16(0);
+    // u32 totals, 4 rows per register, in `out` order.
+    let mut sums = [vdupq_n_u32(0); 8];
 
-    for c in 0..code_len {
-        let codes = codes.as_ptr().add(c * BATCH_SIZE);
-        let dt = table.as_ptr().add(c * BATCH_SIZE);
+    let mut c = 0usize;
+    while c < code_len {
+        // Accumulate at most `GROUP_CHUNKS` chunks in u16 lanes, then widen.
+        let group_end = (c + GROUP_CHUNKS).min(code_len);
+        let mut acc0_lo = vdupq_n_u16(0);
+        let mut acc1_lo = vdupq_n_u16(0);
+        let mut acc2_lo = vdupq_n_u16(0);
+        let mut acc3_lo = vdupq_n_u16(0);
+        let mut acc0_hi = vdupq_n_u16(0);
+        let mut acc1_hi = vdupq_n_u16(0);
+        let mut acc2_hi = vdupq_n_u16(0);
+        let mut acc3_hi = vdupq_n_u16(0);
 
-        let c_lo = vld1q_u8(codes);
-        let lut_lo = vld1q_u8(dt);
-        let lo_lo = vandq_u8(c_lo, low_mask);
-        let hi_lo = vshrq_n_u8::<4>(c_lo);
-        let res_lo_lo = vqtbl1q_u8(lut_lo, lo_lo);
-        let res_hi_lo = vqtbl1q_u8(lut_lo, hi_lo);
-        acc0_lo = vaddq_u16(acc0_lo, vreinterpretq_u16_u8(res_lo_lo));
-        acc1_lo = vaddq_u16(acc1_lo, vshrq_n_u16::<8>(vreinterpretq_u16_u8(res_lo_lo)));
-        acc2_lo = vaddq_u16(acc2_lo, vreinterpretq_u16_u8(res_hi_lo));
-        acc3_lo = vaddq_u16(acc3_lo, vshrq_n_u16::<8>(vreinterpretq_u16_u8(res_hi_lo)));
+        while c < group_end {
+            let codes = codes.as_ptr().add(c * BATCH_SIZE);
+            let dt = table.as_ptr().add(c * BATCH_SIZE);
 
-        let c_hi = vld1q_u8(codes.add(16));
-        let lut_hi = vld1q_u8(dt.add(16));
-        let lo_hi = vandq_u8(c_hi, low_mask);
-        let hi_hi = vshrq_n_u8::<4>(c_hi);
-        let res_lo_hi = vqtbl1q_u8(lut_hi, lo_hi);
-        let res_hi_hi = vqtbl1q_u8(lut_hi, hi_hi);
-        acc0_hi = vaddq_u16(acc0_hi, vreinterpretq_u16_u8(res_lo_hi));
-        acc1_hi = vaddq_u16(acc1_hi, vshrq_n_u16::<8>(vreinterpretq_u16_u8(res_lo_hi)));
-        acc2_hi = vaddq_u16(acc2_hi, vreinterpretq_u16_u8(res_hi_hi));
-        acc3_hi = vaddq_u16(acc3_hi, vshrq_n_u16::<8>(vreinterpretq_u16_u8(res_hi_hi)));
+            let c_lo = vld1q_u8(codes);
+            let lut_lo = vld1q_u8(dt);
+            let lo_lo = vandq_u8(c_lo, low_mask);
+            let hi_lo = vshrq_n_u8::<4>(c_lo);
+            let res_lo_lo = vqtbl1q_u8(lut_lo, lo_lo);
+            let res_hi_lo = vqtbl1q_u8(lut_lo, hi_lo);
+            acc0_lo = vaddq_u16(acc0_lo, vreinterpretq_u16_u8(res_lo_lo));
+            acc1_lo = vaddq_u16(acc1_lo, vshrq_n_u16::<8>(vreinterpretq_u16_u8(res_lo_lo)));
+            acc2_lo = vaddq_u16(acc2_lo, vreinterpretq_u16_u8(res_hi_lo));
+            acc3_lo = vaddq_u16(acc3_lo, vshrq_n_u16::<8>(vreinterpretq_u16_u8(res_hi_lo)));
+
+            let c_hi = vld1q_u8(codes.add(16));
+            let lut_hi = vld1q_u8(dt.add(16));
+            let lo_hi = vandq_u8(c_hi, low_mask);
+            let hi_hi = vshrq_n_u8::<4>(c_hi);
+            let res_lo_hi = vqtbl1q_u8(lut_hi, lo_hi);
+            let res_hi_hi = vqtbl1q_u8(lut_hi, hi_hi);
+            acc0_hi = vaddq_u16(acc0_hi, vreinterpretq_u16_u8(res_lo_hi));
+            acc1_hi = vaddq_u16(acc1_hi, vshrq_n_u16::<8>(vreinterpretq_u16_u8(res_lo_hi)));
+            acc2_hi = vaddq_u16(acc2_hi, vreinterpretq_u16_u8(res_hi_hi));
+            acc3_hi = vaddq_u16(acc3_hi, vshrq_n_u16::<8>(vreinterpretq_u16_u8(res_hi_hi)));
+            c += 1;
+        }
+
+        // Each u16 lane packs two rows (one per byte).  Subtracting the
+        // odd-byte total, shifted into the high half, leaves the even-byte
+        // total; both stay below 65 536 because the group is ≤ GROUP_CHUNKS.
+        let dis0_even = vaddq_u16(
+            vsubq_u16(acc0_lo, vshlq_n_u16::<8>(acc1_lo)),
+            vsubq_u16(acc0_hi, vshlq_n_u16::<8>(acc1_hi)),
+        );
+        let dis0_odd = vaddq_u16(acc1_lo, acc1_hi);
+        let dis1_even = vaddq_u16(
+            vsubq_u16(acc2_lo, vshlq_n_u16::<8>(acc3_lo)),
+            vsubq_u16(acc2_hi, vshlq_n_u16::<8>(acc3_hi)),
+        );
+        let dis1_odd = vaddq_u16(acc3_lo, acc3_hi);
+
+        sums[0] = vaddw_u16(sums[0], vget_low_u16(dis0_even));
+        sums[1] = vaddw_u16(sums[1], vget_high_u16(dis0_even));
+        sums[2] = vaddw_u16(sums[2], vget_low_u16(dis0_odd));
+        sums[3] = vaddw_u16(sums[3], vget_high_u16(dis0_odd));
+        sums[4] = vaddw_u16(sums[4], vget_low_u16(dis1_even));
+        sums[5] = vaddw_u16(sums[5], vget_high_u16(dis1_even));
+        sums[6] = vaddw_u16(sums[6], vget_low_u16(dis1_odd));
+        sums[7] = vaddw_u16(sums[7], vget_high_u16(dis1_odd));
     }
 
-    acc0_lo = vsubq_u16(acc0_lo, vshlq_n_u16::<8>(acc1_lo));
-    acc0_hi = vsubq_u16(acc0_hi, vshlq_n_u16::<8>(acc1_hi));
-    let dis0_even = vaddq_u16(acc0_lo, acc0_hi);
-    let dis0_odd = vaddq_u16(acc1_lo, acc1_hi);
-    vst1q_u16(out.as_mut_ptr(), dis0_even);
-    vst1q_u16(out.as_mut_ptr().add(8), dis0_odd);
-
-    acc2_lo = vsubq_u16(acc2_lo, vshlq_n_u16::<8>(acc3_lo));
-    acc2_hi = vsubq_u16(acc2_hi, vshlq_n_u16::<8>(acc3_hi));
-    let dis1_even = vaddq_u16(acc2_lo, acc2_hi);
-    let dis1_odd = vaddq_u16(acc3_lo, acc3_hi);
-    vst1q_u16(out.as_mut_ptr().add(16), dis1_even);
-    vst1q_u16(out.as_mut_ptr().add(24), dis1_odd);
+    for (i, s) in sums.iter().enumerate() {
+        vst1q_u32(out.as_mut_ptr().add(i * 4), *s);
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-unsafe fn sum_batch_avx2(codes: &[u8], code_len: usize, table: &[u8], out: &mut [u16]) {
+unsafe fn sum_batch_avx2(codes: &[u8], code_len: usize, table: &[u8], out: &mut [u32]) {
     use std::arch::x86_64::*;
 
     let low_mask = _mm256_set1_epi8(0x0f);
-    let mut accu0 = _mm256_setzero_si256();
-    let mut accu1 = _mm256_setzero_si256();
-    let mut accu2 = _mm256_setzero_si256();
-    let mut accu3 = _mm256_setzero_si256();
+    // u32 totals, 8 rows per register, in `out` order.
+    let mut sums = [_mm256_setzero_si256(); 4];
 
-    for c in 0..code_len {
-        let codes = codes.as_ptr().add(c * BATCH_SIZE);
-        let dt = table.as_ptr().add(c * BATCH_SIZE);
+    let mut c = 0usize;
+    while c < code_len {
+        // Accumulate at most `GROUP_CHUNKS` chunks in u16 lanes, then widen.
+        let group_end = (c + GROUP_CHUNKS).min(code_len);
+        let mut accu0 = _mm256_setzero_si256();
+        let mut accu1 = _mm256_setzero_si256();
+        let mut accu2 = _mm256_setzero_si256();
+        let mut accu3 = _mm256_setzero_si256();
 
-        let c_lo = _mm256_loadu_si256(codes as *const __m256i);
-        let lut_lo = _mm256_loadu_si256(dt as *const __m256i);
-        let lo = _mm256_and_si256(c_lo, low_mask);
-        let hi = _mm256_and_si256(_mm256_srli_epi16(c_lo, 4), low_mask);
-        let res_lo = _mm256_shuffle_epi8(lut_lo, lo);
-        let res_hi = _mm256_shuffle_epi8(lut_lo, hi);
-        accu0 = _mm256_add_epi16(accu0, res_lo);
-        accu1 = _mm256_add_epi16(accu1, _mm256_srli_epi16(res_lo, 8));
-        accu2 = _mm256_add_epi16(accu2, res_hi);
-        accu3 = _mm256_add_epi16(accu3, _mm256_srli_epi16(res_hi, 8));
+        while c < group_end {
+            let codes = codes.as_ptr().add(c * BATCH_SIZE);
+            let dt = table.as_ptr().add(c * BATCH_SIZE);
+
+            let c_lo = _mm256_loadu_si256(codes as *const __m256i);
+            let lut_lo = _mm256_loadu_si256(dt as *const __m256i);
+            let lo = _mm256_and_si256(c_lo, low_mask);
+            let hi = _mm256_and_si256(_mm256_srli_epi16(c_lo, 4), low_mask);
+            let res_lo = _mm256_shuffle_epi8(lut_lo, lo);
+            let res_hi = _mm256_shuffle_epi8(lut_lo, hi);
+            accu0 = _mm256_add_epi16(accu0, res_lo);
+            accu1 = _mm256_add_epi16(accu1, _mm256_srli_epi16(res_lo, 8));
+            accu2 = _mm256_add_epi16(accu2, res_hi);
+            accu3 = _mm256_add_epi16(accu3, _mm256_srli_epi16(res_hi, 8));
+            c += 1;
+        }
+
+        // Each u16 lane packs two rows (one per byte).  Subtracting the
+        // odd-byte total, shifted into the high half, leaves the even-byte
+        // total; both stay below 65 536 because the group is ≤ GROUP_CHUNKS.
+        accu0 = _mm256_sub_epi16(accu0, _mm256_slli_epi16(accu1, 8));
+        let dis0 = _mm256_add_epi16(
+            _mm256_permute2f128_si256(accu0, accu1, 0x21),
+            _mm256_blend_epi32(accu0, accu1, 0xF0),
+        );
+        accu2 = _mm256_sub_epi16(accu2, _mm256_slli_epi16(accu3, 8));
+        let dis1 = _mm256_add_epi16(
+            _mm256_permute2f128_si256(accu2, accu3, 0x21),
+            _mm256_blend_epi32(accu2, accu3, 0xF0),
+        );
+
+        // Widen both 128-bit halves of each u16 vector into the u32 totals.
+        // `_mm256_permute2f128_si256` (plain immediate) rather than the
+        // const-generic `_mm256_extracti128_si256`, so this stays source
+        // compatible across the toolchains the two call shapes imply.
+        sums[0] = _mm256_add_epi32(sums[0], _mm256_cvtepu16_epi32(_mm256_castsi256_si128(dis0)));
+        sums[1] = _mm256_add_epi32(
+            sums[1],
+            _mm256_cvtepu16_epi32(_mm256_castsi256_si128(_mm256_permute2f128_si256(
+                dis0, dis0, 0x01,
+            ))),
+        );
+        sums[2] = _mm256_add_epi32(sums[2], _mm256_cvtepu16_epi32(_mm256_castsi256_si128(dis1)));
+        sums[3] = _mm256_add_epi32(
+            sums[3],
+            _mm256_cvtepu16_epi32(_mm256_castsi256_si128(_mm256_permute2f128_si256(
+                dis1, dis1, 0x01,
+            ))),
+        );
     }
 
-    accu0 = _mm256_sub_epi16(accu0, _mm256_slli_epi16(accu1, 8));
-    let dis0 = _mm256_add_epi16(
-        _mm256_permute2f128_si256(accu0, accu1, 0x21),
-        _mm256_blend_epi32(accu0, accu1, 0xF0),
-    );
-    _mm256_storeu_si256(out.as_mut_ptr() as *mut __m256i, dis0);
-
-    accu2 = _mm256_sub_epi16(accu2, _mm256_slli_epi16(accu3, 8));
-    let dis1 = _mm256_add_epi16(
-        _mm256_permute2f128_si256(accu2, accu3, 0x21),
-        _mm256_blend_epi32(accu2, accu3, 0xF0),
-    );
-    _mm256_storeu_si256(out.as_mut_ptr().add(16) as *mut __m256i, dis1);
+    for (i, s) in sums.iter().enumerate() {
+        _mm256_storeu_si256(out.as_mut_ptr().add(i * 8) as *mut __m256i, *s);
+    }
 }
 
 #[cfg(test)]
@@ -798,7 +867,7 @@ mod tests {
         let mut rng = SmallRng::seed_from_u64(7);
         for n in [1usize, 7, 8, 31, 32, 40] {
             for offset in [0usize, 1, 2, 3] {
-                let sums: Vec<u16> = (0..n).map(|_| rng.gen_range(0..4096u16)).collect();
+                let sums: Vec<u32> = (0..n).map(|_| rng.gen_range(0..300_000u32)).collect();
                 let scales: Vec<f32> = (0..n).map(|_| rng.gen_range(-2.0f32..2.0)).collect();
                 let sx2: Vec<f32> = (0..n).map(|_| rng.gen_range(0.0f32..4.0)).collect();
                 let mf: Vec<f32> = (0..n).map(|_| rng.gen_range(0.0f32..2.0)).collect();
@@ -867,6 +936,63 @@ mod tests {
         }
     }
 
+    /// A row's sum must stay exact at every dimension a vector column can
+    /// have, not just while `510·code_len` fits u16 (which breaks above a
+    /// padded dimension of 1024 — i.e. for 1536-d and 3072-d embeddings).
+    ///
+    /// The table here is all-255 and the codes are all-ones, the worst case:
+    /// every one of the `2·code_len` lookups contributes 255.
+    #[test]
+    fn sum_batch_is_exact_beyond_u16_range() {
+        // 1024-d is the shipped size, 2048/4096 are what 1536-d/3072-d pad to,
+        // 65536 probes far past any real embedding.
+        for code_len in [1usize, 128, 129, 256, 512, 1024, 8192] {
+            let table = vec![255u8; code_len * BATCH_SIZE];
+            // Every byte 0xFF: both nibbles are 15, so every lookup is 255.
+            let codes = vec![0xFFu8; code_len * BATCH_SIZE];
+            let mut out = [0u32; BATCH_SIZE];
+            sum_batch(&codes, code_len, &table, &mut out);
+            let expected = 510u32 * code_len as u32;
+            for (row, got) in out.iter().enumerate() {
+                assert_eq!(
+                    *got, expected,
+                    "code_len={code_len} row={row}: {got} != {expected}"
+                );
+            }
+        }
+    }
+
+    /// The SIMD kernels accumulate in u16 lanes between widens, so the group
+    /// boundary is the interesting case: a batch of exactly `GROUP_CHUNKS`,
+    /// one chunk more, and a chunk count that is not a multiple of the group.
+    #[test]
+    fn sum_batch_groups_match_scalar() {
+        use rand::rngs::SmallRng;
+        use rand::{Rng, SeedableRng};
+        let mut rng = SmallRng::seed_from_u64(99);
+        for code_len in [
+            1usize,
+            GROUP_CHUNKS - 1,
+            GROUP_CHUNKS,
+            GROUP_CHUNKS + 1,
+            2 * GROUP_CHUNKS,
+            2 * GROUP_CHUNKS + 7,
+            1024,
+        ] {
+            let table: Vec<u8> = (0..code_len * BATCH_SIZE)
+                .map(|_| rng.gen::<u8>())
+                .collect();
+            let codes: Vec<u8> = (0..code_len * BATCH_SIZE)
+                .map(|_| rng.gen::<u8>())
+                .collect();
+            let mut fast = [0u32; BATCH_SIZE];
+            let mut reference = [0u32; BATCH_SIZE];
+            sum_batch(&codes, code_len, &table, &mut fast);
+            sum_batch_scalar(&codes, code_len, &table, &mut reference);
+            assert_eq!(fast, reference, "code_len={code_len}");
+        }
+    }
+
     #[test]
     fn transpose_roundtrip_matches_row_major_sum() {
         // Build a random f32 table (code_len*32 entries) and random row-major
@@ -896,12 +1022,12 @@ mod tests {
                 ref_sum += table_f32[b * 32 + lo] + table_f32[b * 32 + 16 + hi];
             }
             // Quantized: sum the u8 lookups + dequantize.
-            let mut q_sum = 0u16;
+            let mut q_sum = 0u32;
             for b in 0..code_len {
                 let byte = codes[row * code_len + b];
                 let lo = (byte & 0x0F) as usize;
                 let hi = (byte >> 4) as usize;
-                q_sum += table_u8[b * 32 + lo] as u16 + table_u8[b * 32 + 16 + hi] as u16;
+                q_sum += table_u8[b * 32 + lo] as u32 + table_u8[b * 32 + 16 + hi] as u32;
             }
             let deq = q_sum as f32 * range_scale + n_chunks as f32 * qmin;
             assert!(
@@ -922,7 +1048,7 @@ mod tests {
             use rand::{Rng, SeedableRng};
             let mut rng = SmallRng::seed_from_u64(7);
             let n = 100usize;
-            let sums: Vec<u16> = (0..n).map(|_| rng.gen::<u16>()).collect();
+            let sums: Vec<u32> = (0..n).map(|_| rng.gen_range(0..300_000u32)).collect();
             let scales: Vec<f32> = (0..n).map(|_| rng.gen_range(-2.0..2.0)).collect();
             let sx2: Vec<f32> = (0..n).map(|_| rng.gen_range(0.0..1e6)).collect();
             let mf: Vec<f32> = (0..n).map(|_| rng.gen_range(0.0..1e3)).collect();
@@ -966,7 +1092,7 @@ mod tests {
         // Now verify the batched SIMD/scalar sum matches, batch by batch.
         let n_batches = n_rows.div_ceil(BATCH_SIZE);
         for batch in 0..n_batches {
-            let mut out = [0u16; BATCH_SIZE];
+            let mut out = [0u32; BATCH_SIZE];
             let cbatch =
                 &transposed[batch * code_len * BATCH_SIZE..(batch + 1) * code_len * BATCH_SIZE];
             sum_batch(cbatch, code_len, &table_u8, &mut out);
@@ -975,12 +1101,12 @@ mod tests {
                 if row >= n_rows {
                     continue;
                 }
-                let mut q_sum = 0u16;
+                let mut q_sum = 0u32;
                 for b in 0..code_len {
                     let byte = codes[row * code_len + b];
                     let lo = (byte & 0x0F) as usize;
                     let hi = (byte >> 4) as usize;
-                    q_sum += table_u8[b * 32 + lo] as u16 + table_u8[b * 32 + 16 + hi] as u16;
+                    q_sum += table_u8[b * 32 + lo] as u32 + table_u8[b * 32 + 16 + hi] as u32;
                 }
                 assert_eq!(out[r], q_sum, "batch {batch} row {r}");
             }

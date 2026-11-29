@@ -116,8 +116,13 @@ pub fn rotate_inplace(values: &mut [f32], dim: usize, seed: u64) {
 pub fn code_dot_with_rotated(code: &[u8], rot: &[f32], sum_rot: f32) -> f32 {
     debug_assert!(rot.len() >= code.len() * 8);
     let mut sum_set = 0.0f32;
-    for (word_idx, chunk) in code.chunks_exact(8).enumerate() {
-        let mut word = u64::from_le_bytes(chunk.try_into().unwrap());
+    // `chunks` (not `chunks_exact`): a 1-bit code is `dim/8` bytes, so padded
+    // dimensions below 512 leave a partial trailing word that still holds real
+    // bits — dropping it made every such code look like the all-zero code.
+    for (word_idx, chunk) in code.chunks(8).enumerate() {
+        let mut buf = [0u8; 8];
+        buf[..chunk.len()].copy_from_slice(chunk);
+        let mut word = u64::from_le_bytes(buf);
         let base = word_idx * 64;
         while word != 0 {
             let t = word.trailing_zeros() as usize;
@@ -851,7 +856,7 @@ pub struct RabitqFastScan<'a> {
     dim: u32,
     /// u8-quantized `d/4 × 16` table for 1-bit FastScan (flat `d/4·16` bytes).
     table_u8: Vec<u8>,
-    /// Dequantization: `sum_f32 = sum_u16·range_scale + num_chunks·qmin`.
+    /// Dequantization: `sum_f32 = sum_u32·range_scale + num_chunks·qmin`.
     qmin: f32,
     range_scale: f32,
     num_chunks: usize,
@@ -877,7 +882,7 @@ impl<'a> RabitqFastScan<'a> {
         } else {
             (Vec::new(), 0.0, 0.0, 0)
         };
-        // `full_dot = 2·(sum_u16·range_scale + num_chunks·qmin) − sum_rot`
+        // `full_dot = 2·(sum_u32·range_scale + num_chunks·qmin) − sum_rot`
         //        = (2·range_scale)·sum + (2·num_chunks·qmin − sum_rot).
         let a_full = 2.0 * range_scale;
         let b_full = 2.0 * num_chunks as f32 * qmin - rq.sum_q;
@@ -929,8 +934,11 @@ impl<'a> RabitqFastScan<'a> {
     }
 
     /// Sum the quantized table for one 32-row transposed batch (1-bit).
+    ///
+    /// The sums are u32: a row's sum is up to `510·code_len = 63.75·dim`, which
+    /// overflows u16 for any padded dimension above 1024.
     #[inline]
-    pub fn sum_batch(&self, batch_codes: &[u8], out: &mut [u16]) {
+    pub fn sum_batch(&self, batch_codes: &[u8], out: &mut [u32]) {
         crate::access_method::quantization::rabitq_fastscan::sum_batch(
             batch_codes,
             self.code_len(),
@@ -944,7 +952,7 @@ impl<'a> RabitqFastScan<'a> {
     #[inline]
     pub fn estimate_batch(
         &self,
-        sums: &[u16],
+        sums: &[u32],
         scales: &[f32],
         sx2: &[f32],
         mf: &[f32],
@@ -975,7 +983,7 @@ impl<'a> RabitqFastScan<'a> {
     #[inline]
     pub unsafe fn estimate_batch_raw(
         &self,
-        sums: &[u16],
+        sums: &[u32],
         scales: *const u8,
         sx2: *const u8,
         mf: *const u8,
@@ -1002,8 +1010,8 @@ impl<'a> RabitqFastScan<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn estimate_batch_2bit(
         &self,
-        sums0: &[u16],
-        sums1: &[u16],
+        sums0: &[u32],
+        sums1: &[u32],
         scales: &[f32],
         sx2: &[f32],
         mf: &[f32],
@@ -1025,9 +1033,9 @@ impl<'a> RabitqFastScan<'a> {
         );
     }
 
-    /// Dequantize a u16 FastScan sum to the f32 `Σ_{set bits} rot`.
+    /// Dequantize a FastScan sum to the f32 `Σ_{set bits} rot`.
     #[inline]
-    pub fn dequantize_sum(&self, q: u16) -> f32 {
+    pub fn dequantize_sum(&self, q: u32) -> f32 {
         q as f32 * self.range_scale + self.num_chunks as f32 * self.qmin
     }
 
@@ -1078,6 +1086,64 @@ mod tests {
 
     fn approx(a: f32, b: f32, eps: f32) -> bool {
         (a - b).abs() <= eps
+    }
+
+    /// The 1-bit FastScan estimate must stay accurate at every dimension, not
+    /// only while the running sum fits in u16.
+    ///
+    /// The sum is `Σ 2·code_len` table lookups of values in `0..=255`, i.e. up
+    /// to `63.75·dim`: at a padded dimension of 1280 and above it used to wrap
+    /// u16 and the full dot came back with the wrong sign (relative error
+    /// > 3.0), which silently destroys the L2 estimate — and with it every
+    /// ranking and every `worst`-bound prune that depends on it.  1536-d and
+    /// 3072-d embeddings pad to 2048-d and 4096-d, so this was the shipped
+    /// behaviour for the most common embedding sizes above 1024.
+    #[test]
+    fn fastscan_full_dot_stays_accurate_at_high_dimension() {
+        use rand::rngs::SmallRng;
+        use rand::{Rng, SeedableRng};
+        for dim in [
+            8usize, 16, 32, 64, 128, 1024, 1280, 1536, 2048, 3072, 4096, 8192,
+        ] {
+            let q = RabitqQuantizer::new(1, 42, dim);
+            let mut rng = SmallRng::seed_from_u64(11);
+            let v: Vec<f32> = (0..dim).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+            let qv = q.quantize(&v);
+            let rq = q.rotate_query(&v);
+            let fastscan = RabitqFastScan::new(&rq, 1, q.dim());
+            let transposed = crate::access_method::quantization::rabitq_fastscan::transpose_1bit(
+                &qv.packed_code,
+                1,
+                fastscan.code_len(),
+            );
+            let mut sums = [0u32; 32];
+            fastscan.sum_batch(&transposed, &mut sums);
+            let sum_set = fastscan.dequantize_sum(sums[0]);
+            let actual = fastscan.full_dot_1bit(sum_set);
+            let exact = qv.dot_with_rotated(&rq.rotated);
+            // The u8 table quantization bounds the per-row error: every one of
+            // the `2·code_len` lookups is off by at most half a step, and the
+            // full dot doubles the sum's error.  Anything beyond that is the
+            // accumulator width, not the quantization.
+            let table = RabitqFastScan::build_table(&rq.rotated);
+            let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
+            for v in &table {
+                lo = lo.min(*v);
+                hi = hi.max(*v);
+            }
+            let bound = 2.0 * fastscan.code_len() as f32 * (hi - lo) / 255.0 + 1e-3;
+            let err = (actual - exact).abs();
+            assert!(
+                err <= bound,
+                "dim={dim} (padded {}, code_len {}): fastscan dot {actual} vs exact {exact} \
+                 (abs err {err} > table-quantization bound {bound})",
+                q.dim(),
+                fastscan.code_len()
+            );
+            // The estimate must also keep the right sign, which is what a
+            // wrapping sum destroys first.
+            assert_eq!(actual > 0.0, exact > 0.0, "dim={dim}: sign flipped");
+        }
     }
 
     #[test]
@@ -1147,7 +1213,7 @@ mod tests {
             1,
             fastscan.code_len(),
         );
-        let mut sums = [0u16; 32];
+        let mut sums = [0u32; 32];
         fastscan.sum_batch(&transposed, &mut sums);
         let sum_set = fastscan.dequantize_sum(sums[0]);
         let expected_dot = qv.dot_with_rotated(&rq.rotated);
@@ -1638,8 +1704,8 @@ mod two_bit_tests {
             1,
             dim / 8,
         );
-        let mut s0 = [0u16; 32];
-        let mut s1 = [0u16; 32];
+        let mut s0 = [0u32; 32];
+        let mut s1 = [0u32; 32];
         fastscan.sum_batch(&p0, &mut s0);
         fastscan.sum_batch(&p1, &mut s1);
         let scale = -2.0 * qv.sum_of_x2 / qv.l1_of_rotated.max(1e-9);

@@ -141,7 +141,7 @@ pub unsafe fn for_each_candidate(
                     if num_bits == 1 {
                         // 1-bit: SIMD FastScan sum + fused SIMD estimate over
                         // 32-row transposed batches.
-                        let mut sums = [0u16; 32];
+                        let mut sums = [0u32; 32];
                         let mut dists = [0f32; 32];
                         for batch in 0..view.num_batches() {
                             fastscan.sum_batch(view.code_batch(batch), &mut sums);
@@ -177,8 +177,8 @@ pub unsafe fn for_each_candidate(
                         // 2-bit: SIMD FastScan over both bit-planes
                         // (sign + ex), fused into one SIMD estimate per
                         // 32-row transposed batch.
-                        let mut sums0 = [0u16; 32];
-                        let mut sums1 = [0u16; 32];
+                        let mut sums0 = [0u32; 32];
+                        let mut sums1 = [0u32; 32];
                         let mut dists = [0f32; 32];
                         for batch in 0..view.num_batches() {
                             fastscan.sum_batch(view.code_batch_plane0(batch), &mut sums0);
