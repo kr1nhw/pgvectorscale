@@ -294,8 +294,23 @@ stays global across several HOT segments.  The bounded-vs-exhaustive
 equivalence test from the previous round still passes on a HOT index, a
 consolidated WARM one, and the two mixed.
 
-BMS/Neon measurements (§16 protocol, 0.25cu / 1c4g, 10k–1M) are in the
-deployment report; this section covers the mechanism and the repo-side proof.
+### Measured on BMS/Neon (0.25cu, `LIMIT 100`, same databases and indexes)
+
+The two arms differ only in the reloption, so this isolates the bound:
+
+| cell | probes | candidates | reranks `rerank_k=100` | reranks `rerank_k=0` | plan buffers |
+|---|---|---|---|---|---|
+| 10k / 100 lists | 8 | 788 | **100** | 788 | 1,111 / 4,092 |
+| 10k / 100 lists | 32 | 3,180 | **100** | 3,180 | 1,171 / 14,515 |
+| 100k / 316 lists | 8 | 2,715 | **100** | 2,715 | 1,641 / 15,592 |
+| 100k / 316 lists | 32 | 10,611 | **100** | 10,611 | 1,686 / **57,731** |
+
+p50 on the archived baseline (`c14`) → this build (`c16`): **1,501 → 285 ms**
+(100k, 8 probes, 1 client), **7,203 → 425 ms** (100k, 8 probes, 8 clients),
+**6,600 → 669 ms** (100k, 32 probes), **295 → 7.9 ms** (10k, 100 probes) and
+**2,399 → 204 ms** (10k, 100 probes, 8 clients).  At `probes = 1` the gain is
+small (1.0–1.3×) because a single list was never the bottleneck.  The 1M arm and
+the `perf` replay are the open follow-ups; `E3 §17` has the full table.
 
 ---
 
