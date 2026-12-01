@@ -5,9 +5,9 @@ experiment, what each one actually is, and what was done about it.
 
 | # | item | verdict |
 |---|---|---|
-| 1 | `rabitq_fastscan::sum_batch` / `sum_batch_neon` overflow at high dimension | **real, fixed here** (plus a second, smaller truncation bug in the same path) |
-| 2 | C-13: `agentvec` IVF scan returns zero rows for most `ivf_probes` | **real, root-caused, not fixed** (data-dependent: degenerate k-means + arbitrary tie-breaking) |
-| 3 | 100k-row build OOMs at 512 Mi; `sample_size` not exposed on the `agentvec` AM | **confirmed, measured** |
+| 1 | `rabitq_fastscan::sum_batch` / `sum_batch_neon` overflow at high dimension | **fixed** (plus a second, smaller truncation bug in the same path) |
+| 2 | C-13: `agentvec` IVF scan returns zero rows for most `ivf_probes` | **fixed** — immune to the degenerate-centroid case that produced it |
+| 3 | 100k-row build OOMs at 512 Mi; `sample_size` not exposed on the `agentvec` AM | **fixed without a new option**: the sample is sized from the list count and streamed through a temp file beyond `maintenance_work_mem` |
 | 4 | "1-bit RaBitQ has poor recall" | **misattributed**: the loss is IVF list coverage, not 1-bit precision |
 
 Reproduce scripts and logs from the session live in `target/tmp/` (git-ignored)
@@ -239,3 +239,158 @@ reproduced on PG 18 at all. Worth its own ticket.
 * End-to-end effect (same probe, before → after): the FastScan `full_dot`
   relative error against the exact dot at dim 1536 / 3072 / 4096 goes from
   3.5 / 4.4 / 4.2 (wrong sign) to ≤ 0.001.
+
+---
+
+## Implementation status (this round)
+
+All of the above landed as code, with the tests listed at the end of each item.
+
+### #1 — FastScan sum width (fixed)
+
+`sums` are `u32` from `sum_batch` through `estimate_batch*`; the SIMD kernels
+keep u16 lanes and widen every `GROUP_CHUNKS = 128` chunks (both nibble planes
+of a chunk land in one lane before the widen, so 128 — not 256 — is the largest
+group that cannot wrap).  `code_dot_with_rotated` also stopped dropping the
+trailing partial word (`chunks_exact(8)` → `chunks(8)`), which had made every
+code shorter than 8 bytes read as all zeros.
+
+Tests: `sum_batch_is_exact_beyond_u16_range`,
+`sum_batch_groups_match_scalar`, `fastscan_full_dot_stays_accurate_at_high_dimension`
+(8…8192 dimensions, error bounded by the table-quantization error).
+
+### #2 — C-13 (fixed, no REINDEX needed)
+
+Two independent changes; either alone removes the zero-row outcome, both are in:
+
+* **Training cannot degenerate.** `kmeans_plus_plus_init` draws each centroid
+  with a single-pass weighted reservoir (Efraimidis–Spirakis) instead of a
+  `cumulative >= threshold` scan whose `+inf` total fell through to the
+  `n-1` fallback, and it rejects duplicate seeds — so a table of identical
+  vectors yields **one** centroid and a `NOTICE`, never `k` copies of one point.
+  `lloyds_algorithm` re-seeds empty clusters from the largest-residual points
+  instead of freezing them at their seed, converges on relative movement (it
+  used to always burn all 100 iterations), and the *effective* list count is
+  what gets written to the meta page, the directory, the centroid page and the
+  router.
+* **Probe selection cannot be all-empty.** New `find_probe_lists` ranks
+  `(populated, distance, list_id)` and fills the remainder with the nearest
+  empty lists, using an O(lists) occupancy mask that falls back to a header
+  check for a list with `num_tuples == 0` (the standalone `ivf` AM appends to
+  the active buffer without bumping it).  `find_nearest_centroids` keeps pure
+  nearest-k semantics but now uses a **total** order (`total_cmp` then id), so
+  exact ties resolve deterministically instead of via
+  `partial_cmp(..).unwrap_or(Equal)`.
+
+Verified on PG 17 (deployed 0.9.0 shape) and PG 18 (this tree): on a 1000-row
+table of **identical** vectors — the case that returned zero rows for
+`lists >= 20, 1 < probes < lists` — every `(ivf_lists, ivf_probes)` cell now
+returns `LIMIT` rows, and the same holds on distinct data.  Existing indexes
+with degenerate centroids become usable as soon as the new library loads,
+because the fix is on the read path.
+
+Tests: `test_kmeans_plus_plus_init_duplicate_vectors_collapse_to_one`,
+`test_kmeans_plus_plus_init_ignores_duplicate_mass`,
+`test_lloyds_algorithm_leaves_no_empty_cluster`,
+`test_lloyds_algorithm_populates_clusters_with_duplicates`,
+`test_find_probe_lists_prefers_populated_lists_under_ties`,
+`test_find_probe_lists_is_deterministic_under_ties`,
+`test_agentvec_duplicate_vectors_never_return_zero_rows`,
+`test_agentvec_every_probe_count_returns_limit_rows`.
+
+### #3 — build memory, no new SQL option
+
+* **The sample is sized from the list count**: `256` points per centroid,
+  floored at 1 024 and capped at 30 000, never more than the table holds
+  (`ivf::centroid::training_sample_size`).  That is the rule the consolidation
+  path already used and the faiss default; it takes a 1024-d, 10-list build from
+  a fixed 30 000-vector (~120 MB) sample to 2 560 (~10 MB).
+* **Placement is governed by `maintenance_work_mem`**: the reservoir starts in
+  memory with as many rows as `maintenance_work_mem / 2` can hold and
+  **migrates to a PostgreSQL temp file** (`BufFile`) the first time it would
+  exceed that, so a large sample costs disk rather than heap.  A `NOTICE`
+  reports the sample size and where it lives.
+* **k-means runs over the stream.** `VectorSource` gives the algorithms one
+  implementation for both placements: k-means++ costs one sequential sweep per
+  centroid (bounded to `max(1 024, 2 GFlop ÷ (k·dim))` seed rows), Lloyd's two
+  sweeps per iteration, and neither holds the sample.
+* **The assignment buffers follow the same budget**: the seal threshold is now
+  `clamp(budget ÷ (lists × entry_bytes), 1 000, 10 000)` instead of a fixed
+  10 000 entries per list (~190 MB at 1 000 lists regardless of the GUC).
+* **Consolidation streams too**: the HOT region is walked twice
+  (`for_each_element`) instead of being collected into
+  `Vec<(tid, Vec<f32>)>`, so the maintenance worker no longer materialises up to
+  `hot_segment_max_rows` vectors (~200 MB at 50 000 rows / 1024-d).
+* **Builds are cancellable**: the training loops and the region walks call
+  `check_for_interrupts!()`, and the maintenance worker sleeps in one-second
+  slices so a shutdown does not wait out a full `maintenance_interval`.  A
+  `pg_cancel_backend` during a 100-list training run now stops it in 261 ms; a
+  build previously ignored termination for 57 minutes.
+
+Measured on the 0.25 cu pod (PG 17, 1024-d, `ivf_lists = 10`) **before**: peak
+container anon RSS 321 MB at 25k rows, OOM-killed at 50k under the 512 Mi limit,
+940 MB at 100k.  The row-proportional term in that profile was the fixed sample
+plus the unsized buffers; both are now fixed-size or disk-backed, and the
+per-build sample is reported as `2 560 vector(s) … 10.0 MB` for any table size
+(`25 600 … 100.0 MB streamed through a temp file` at `ivf_lists = 100`).
+
+Tests: `reservoir_keeps_capacity_rows_from_the_input`,
+`reservoir_keeps_every_small_row`, `slice_source_reads_rows_in_chunks`,
+`test_consolidation_sample_is_bounded_and_faithful`,
+`test_consolidation_sample_replaces`,
+`test_training_sample_size_scales_with_lists`.
+
+### Two bugs found while validating
+
+* A scan that mixes exact and approximate candidates (a HOT segment next to a
+  WARM one) republished the AM's own distance as the executor's orderby hint.
+  That value is not bit-identical to what the operator computes, so on exact
+  ties it can be an ulp larger and the executor raises
+  `index returned tuples in wrong order`.  The downgraded stream now publishes
+  `-inf`, the one value that is always a safe bound.
+* After a crash during a build, a later scan of that index can fail with
+  `hnswsq index is not valid (bad magic)`: the embedded router region is created
+  once per index and is not rebuilt.  Pre-existing and unrelated to these
+  changes; recorded here so it gets its own ticket.
+
+---
+
+## Deployed verification (BMS, `lakeon-compute-v17:c13c`)
+
+The patched tree was built against the Neon PG17 fork (`neon` feature, ABI
+asserted), baked into a new compute image and rolled out to the control plane:
+
+```
+lakeon-compute-v17:c13c   (lakeon-api-config LAKEON_COMPUTE_IMAGE)
+compute pod limits 250m / 512Mi          # the E1 0.25cu shape
+```
+
+Measured inside that pod (real Neon compute, PG 17.5, `maintenance_work_mem`
+32 MB):
+
+| check | result |
+|---|---|
+| extension version | `0.9.0` (this build) |
+| C-13 matrix, 1000 **identical** vectors, `lists ∈ {10,20,50,100}` | **2000/2000 rows in every cell** (was 0 for `1 < probes < lists`) |
+| NOTICE at build | `k-means training sample: 1000 vector(s) for up to 100 list(s), 3.9 MB in memory` + `only 1 distinct direction(s); using 1 list(s) instead of 100` |
+| 100 000 × 1024-d load | 20 MB anon RSS |
+| 100 000 × 1024-d `CREATE INDEX` | **56 s, peak anon RSS 21 MB, no OOM** (was OOM-killed at 50 000 rows) |
+| segment after build | `warm:ivf_rabitq:100000 hot:hnsw:0`, `LIMIT 100` returns 100 rows |
+
+### One deployment-pipeline finding
+
+`/data/remote-scripts/patch-vectorscale-samplescan.py` (a block-range
+`IndexBuildHeapScanSample` helper layered on `table_beginscan_strat` +
+`index_build_range_scan`) is **not safe to enable**: an image built with it
+(`c13b`) crashes the first agentvec build inside a Neon compute — the backend
+dies and the compute is left in recovery (`Consistent recovery state has not
+been yet reached`). The patch also needed a hand fix to compile (`pg_sys`
+exposes `SnapshotAnyData`, not the `SnapshotAny` macro). Images c13c+ are built
+without it, and the sample pass reads the whole heap again — which is fine now
+that the reservoir only needs `lists × 256` rows.
+
+Two smaller pipeline notes: the compute resource shape now comes from
+`LAKEON_COMPUTE_CPU` / `LAKEON_COMPUTE_MEMORY` on the API deployment
+(`250m` / `512Mi` for the E1 shape, i.e. the `ComputeSize.CU_025` values the
+code declares), and the API validates `suspendTimeout` as `^\\d+m$`.
+

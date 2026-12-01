@@ -11,6 +11,7 @@ pub mod insert;
 pub mod list_directory;
 pub mod meta_page;
 pub mod options;
+pub mod sample;
 pub mod scan;
 pub mod segment;
 pub mod simd;

@@ -47,11 +47,40 @@ pub struct DistanceIndex {
     pub index: usize,
 }
 
+/// Total order over centroid candidates: distance, then list id.
+///
+/// The comparison has to be *total*: `f32::partial_cmp` returns `None` for NaN
+/// and the previous code mapped that to `Equal`, so `select_nth_unstable_by`
+/// was free to return any subset of the candidates.  On high-dimensional data
+/// exact distance ties are routine (and are *guaranteed* when the training
+/// sample collapsed to a single centroid), which is how a scan could end up
+/// probing nothing but empty lists.  Ties now resolve by list id, so the same
+/// query always probes the same lists.
+#[inline]
+fn candidate_cmp(a: &DistanceIndex, b: &DistanceIndex) -> std::cmp::Ordering {
+    a.distance
+        .total_cmp(&b.distance)
+        .then_with(|| a.index.cmp(&b.index))
+}
+
+/// Select the `n` smallest candidates in place and return their indices in
+/// ascending order.
+fn select_nearest(candidates: &mut [DistanceIndex], n: usize) -> Vec<usize> {
+    let n = n.min(candidates.len());
+    if n == 0 {
+        return Vec::new();
+    }
+    candidates.select_nth_unstable_by(n - 1, candidate_cmp);
+    candidates[..n].sort_by(candidate_cmp);
+    candidates[..n].iter().map(|d| d.index).collect()
+}
+
 /// Compute distances from a query vector to all centroids, returning
 /// the indices of the `n_probe` nearest centroids sorted by distance.
 ///
-/// This is the first step of IVF search: find which posting lists to scan.
-/// Uses SIMD distance computation for each centroid comparison.
+/// This is the assignment step (which list does a vector belong to) and the
+/// basis of probe selection; see [`find_probe_lists`] for the scan-side
+/// variant that also skips lists known to be empty.
 pub fn find_nearest_centroids(
     query: &[f32],
     centroids: &[Vec<f32>],
@@ -63,9 +92,6 @@ pub fn find_nearest_centroids(
     }
 
     let dist_fn = get_simd_distance_fn(distance_type);
-    let n_probe = n_probe.min(centroids.len());
-
-    // Compute all distances using SIMD
     let mut distances: Vec<DistanceIndex> = centroids
         .iter()
         .enumerate()
@@ -74,22 +100,57 @@ pub fn find_nearest_centroids(
             index: i,
         })
         .collect();
+    select_nearest(&mut distances, n_probe)
+}
 
-    // Partial sort to find the n_probe nearest
-    distances.select_nth_unstable_by(n_probe - 1, |a, b| {
-        a.distance
-            .partial_cmp(&b.distance)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+/// Select the lists to probe for a query.
+///
+/// Same ranking as [`find_nearest_centroids`] with one extra rule: a list that
+/// is believed to hold entries is always preferred over one that is believed to
+/// be empty.  Without it the probe set can consist entirely of empty lists --
+/// the index has a valid plan, a populated segment, and returns zero rows.
+///
+/// `live[i]` is the occupancy of list `i` (see
+/// `IvfListDirectory::live_lists`); entries missing from the slice count as
+/// live, so callers that do not track occupancy keep the old behaviour.
+///
+/// When fewer than `n_probe` lists are live, the remainder is filled with the
+/// nearest non-live ones, which keeps `probes == lists` exhaustive and keeps a
+/// freshly created (still empty) index sane.
+pub fn find_probe_lists(
+    query: &[f32],
+    centroids: &[Vec<f32>],
+    distance_type: DistanceType,
+    n_probe: usize,
+    live: &[bool],
+) -> Vec<usize> {
+    if centroids.is_empty() || n_probe == 0 {
+        return Vec::new();
+    }
 
-    // Sort only the top n_probe
-    distances[..n_probe].sort_by(|a, b| {
-        a.distance
-            .partial_cmp(&b.distance)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    let dist_fn = get_simd_distance_fn(distance_type);
+    let mut live_candidates: Vec<DistanceIndex> = Vec::with_capacity(centroids.len().min(n_probe));
+    let mut empty_candidates: Vec<DistanceIndex> = Vec::new();
+    for (i, centroid) in centroids.iter().enumerate() {
+        let candidate = DistanceIndex {
+            distance: dist_fn(query, centroid),
+            index: i,
+        };
+        if live.get(i).copied().unwrap_or(true) {
+            live_candidates.push(candidate);
+        } else {
+            empty_candidates.push(candidate);
+        }
+    }
 
-    distances[..n_probe].iter().map(|d| d.index).collect()
+    let mut probes = select_nearest(&mut live_candidates, n_probe);
+    if probes.len() < n_probe {
+        probes.extend(select_nearest(
+            &mut empty_candidates,
+            n_probe - probes.len(),
+        ));
+    }
+    probes
 }
 
 /// A candidate result from scanning a posting list.
@@ -401,6 +462,97 @@ mod tests {
         assert_eq!(result.len(), 2);
         assert_eq!(result[0], 0); // same direction
         assert_eq!(result[1], 1); // orthogonal
+    }
+
+    /// The C-13 shape: every centroid is the same point, so every distance is
+    /// exactly tied and only one list holds the data.
+    ///
+    /// The probe set must still contain the populated list for every `n_probe`;
+    /// ranking by distance alone used to return an arbitrary subset of the tied
+    /// (empty) lists and the scan then emitted zero rows.
+    #[test]
+    fn test_find_probe_lists_prefers_populated_lists_under_ties() {
+        let query = vec![1.0f32, 0.0, 0.0, 0.0];
+        let centroids: Vec<Vec<f32>> = (0..20).map(|_| vec![0.5f32, 0.0, 0.0, 0.0]).collect();
+        let mut live = vec![false; centroids.len()];
+        live[0] = true; // all 1000 rows are in list 0
+
+        for n_probe in 1..=centroids.len() {
+            let probes = find_probe_lists(&query, &centroids, DistanceType::L2, n_probe, &live);
+            assert_eq!(probes.len(), n_probe, "n_probe={n_probe}");
+            assert!(
+                probes.contains(&0),
+                "n_probe={n_probe}: the populated list must be probed, got {probes:?}"
+            );
+            // Everything else must still be distinct.
+            let mut sorted = probes.clone();
+            sorted.sort();
+            sorted.dedup();
+            assert_eq!(sorted.len(), n_probe, "duplicate probe ids: {probes:?}");
+        }
+    }
+
+    /// Ties must resolve deterministically (by list id), not arbitrarily.
+    #[test]
+    fn test_find_probe_lists_is_deterministic_under_ties() {
+        let query = vec![0.0f32; 4];
+        let centroids: Vec<Vec<f32>> = (0..8).map(|_| vec![1.0f32, 1.0, 1.0, 1.0]).collect();
+        let live = vec![true; centroids.len()];
+        let first = find_probe_lists(&query, &centroids, DistanceType::L2, 3, &live);
+        for _ in 0..8 {
+            assert_eq!(
+                find_probe_lists(&query, &centroids, DistanceType::L2, 3, &live),
+                first
+            );
+        }
+        assert_eq!(first, vec![0, 1, 2], "ties resolve by list id");
+    }
+
+    /// With no occupancy information every list counts as live, so the probe set
+    /// is exactly the nearest `n_probe` lists (the pre-existing behaviour).
+    #[test]
+    fn test_find_probe_lists_without_occupancy_matches_nearest() {
+        let query = vec![0.0f32, 0.0];
+        let centroids = vec![
+            vec![1.0f32, 0.0],
+            vec![10.0, 10.0],
+            vec![0.5, 0.5],
+            vec![2.0, 0.0],
+        ];
+        for n_probe in 1..=centroids.len() {
+            assert_eq!(
+                find_probe_lists(&query, &centroids, DistanceType::L2, n_probe, &[]),
+                find_nearest_centroids(&query, &centroids, DistanceType::L2, n_probe),
+                "n_probe={n_probe}"
+            );
+        }
+    }
+
+    /// Fewer populated lists than probes: fill the remainder with the nearest
+    /// empty ones so `probes == lists` stays exhaustive and no probe slot is
+    /// wasted (the index may still gain entries there).
+    #[test]
+    fn test_find_probe_lists_fills_with_nearest_empty_lists() {
+        let query = vec![0.0f32, 0.0];
+        let centroids = vec![
+            vec![100.0f32, 0.0], // far, live
+            vec![1.0, 0.0],      // near, empty
+            vec![2.0, 0.0],      // empty
+            vec![0.5, 0.0],      // nearest, empty
+        ];
+        let live = vec![true, false, false, false];
+        let probes = find_probe_lists(&query, &centroids, DistanceType::L2, 3, &live);
+        assert_eq!(probes, vec![0, 3, 1], "live first, then nearest empty");
+        assert_eq!(probes.len(), 3);
+    }
+
+    #[test]
+    fn test_find_probe_lists_zero_probe_and_no_centroids() {
+        let centroids: Vec<Vec<f32>> = vec![vec![1.0f32, 0.0]];
+        assert!(
+            find_probe_lists(&[0.0f32, 0.0], &centroids, DistanceType::L2, 0, &[true]).is_empty()
+        );
+        assert!(find_probe_lists(&[0.0f32, 0.0], &[], DistanceType::L2, 2, &[]).is_empty());
     }
 
     // ===================== Posting list scan tests =====================

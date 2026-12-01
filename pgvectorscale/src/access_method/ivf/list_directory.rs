@@ -8,6 +8,7 @@ use pgrx::*;
 use pgvectorscale_derive::{Readable, Writeable};
 use rkyv::{Archive, Deserialize, Serialize};
 
+use crate::access_method::ivf::segment::IvfListHeader;
 use crate::access_method::node::{ReadableNode, WriteableNode};
 use crate::util::chain::{ChainItemReader, ChainTapeWriter};
 use crate::util::page::PageType;
@@ -75,6 +76,43 @@ impl IvfListDirectory {
     /// Get mutable metadata for a specific list.
     pub fn get_list_mut(&mut self, list_id: u16) -> Option<&mut IvfListMetadata> {
         self.lists.get_mut(list_id as usize)
+    }
+
+    /// Occupancy mask for probe selection, indexed by list id.
+    ///
+    /// `num_tuples` is maintained by every writer (bulk build, embedded build,
+    /// consolidation, vacuum) and is free to read, so a healthy index costs no
+    /// I/O at all.  The one gap is a list whose entries are still in the
+    /// unpublished active buffer: the standalone IVF AM appends there without
+    /// bumping `num_tuples`, so a list that reports zero tuples gets its header
+    /// checked before it is demoted to "empty".  The checks stop as soon as
+    /// `min_live` populated lists are known, so the extra I/O is bounded by the
+    /// probe budget.
+    pub fn live_lists(&self, index: &PgRelation, min_live: usize) -> Vec<bool> {
+        let mut live: Vec<bool> = self.lists.iter().map(|l| l.num_tuples > 0).collect();
+        let mut count = live.iter().filter(|l| **l).count();
+        if count >= min_live {
+            return live;
+        }
+        for (i, list) in self.lists.iter().enumerate() {
+            if live[i] || !list.header.is_valid() {
+                continue;
+            }
+            let header = IvfListHeader::load(index, list.header);
+            let pending = header
+                .active
+                .as_ref()
+                .map(|a| a.num_entries > 0)
+                .unwrap_or(false);
+            if pending {
+                live[i] = true;
+                count += 1;
+                if count >= min_live {
+                    break;
+                }
+            }
+        }
+        live
     }
 
     /// Store the list directory at the AM's fixed slot (`base + 1`).

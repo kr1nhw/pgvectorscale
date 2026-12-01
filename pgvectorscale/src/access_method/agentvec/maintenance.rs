@@ -58,16 +58,36 @@ pub extern "C-unwind" fn agentvec_maintenance_worker_main(_arg: pg_sys::Datum) {
             );
         }
 
-        let interval_ms = BackgroundWorker::transaction(|| pass_interval_ms());
-        BackgroundWorker::wait_latch(Some(Duration::from_millis(interval_ms)));
-        if BackgroundWorker::sigterm_received()
-            || BackgroundWorker::sigint_received()
-            || unsafe { pg_sys::ShutdownRequestPending != 0 }
-        {
+        // Sleep in one-second slices: the postmaster waits for this worker during
+        // shutdown, so honouring the request immediately matters more than a
+        // single long `wait_latch` (a full `maintenance_interval` of delay made
+        // `pg_ctl stop` look hung).
+        let interval_ms = BackgroundWorker::transaction(|| pass_interval_ms()).max(0) as u64;
+        let mut slept = 0u64;
+        while slept < interval_ms {
+            let slice = (interval_ms - slept).min(SLEEP_SLICE_MS);
+            BackgroundWorker::wait_latch(Some(Duration::from_millis(slice)));
+            if exit_requested() {
+                pgrx::log!("agentvec maintenance worker exiting");
+                return;
+            }
+            slept += slice;
+        }
+        if exit_requested() {
             break;
         }
     }
     pgrx::log!("agentvec maintenance worker exiting");
+}
+
+/// Longest single sleep between shutdown checks.
+const SLEEP_SLICE_MS: u64 = 1_000;
+
+/// Whether the postmaster asked this worker to stop.
+fn exit_requested() -> bool {
+    BackgroundWorker::sigterm_received()
+        || BackgroundWorker::sigint_received()
+        || unsafe { pg_sys::ShutdownRequestPending != 0 }
 }
 
 /// Launch the maintenance worker for the current database unless one is

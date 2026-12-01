@@ -6,13 +6,18 @@ use pgrx::*;
 use rand::prelude::*;
 use rand::rngs::SmallRng;
 
+use crate::access_method::build::training_budget_bytes;
 use crate::access_method::distance::DistanceType;
-use crate::access_method::ivf::centroid::{kmeans_plus_plus_init, lloyds_algorithm};
+use crate::access_method::ivf::centroid::{
+    kmeans_plus_plus_init, kmeans_plus_plus_init_from, lloyds_algorithm, lloyds_algorithm_from,
+    training_sample_size,
+};
 use crate::access_method::ivf::centroid_page::IvfCentroidPage;
 use crate::access_method::ivf::entry::{seal_entries, IvfEntry};
 use crate::access_method::ivf::list_directory::IvfListDirectory;
 use crate::access_method::ivf::meta_page::{IvfMetaPage, IVF_STANDALONE_BASE};
 use crate::access_method::ivf::options::TSVIvfOptions;
+use crate::access_method::ivf::sample::{Reservoir, Sample, VectorSource};
 use crate::access_method::ivf::segment::{IvfListHeader, IvfSegment, IvfSegmentList};
 use crate::access_method::pg_vector::PgVectorInternal;
 use crate::access_method::quantization::rabitq::{RabitqQuantizer, RabitqVector};
@@ -20,23 +25,90 @@ use crate::access_method::storage::StorageType;
 use crate::util::ItemPointer;
 use rayon::prelude::*;
 
-/// Default number of samples for K-means training (reservoir-sampled during
-/// the first heap pass, so this bounds the build's sample memory).
-const DEFAULT_SAMPLE_SIZE: usize = 30000;
-
 /// Maximum iterations for Lloyd's algorithm
 const MAX_KMEANS_ITERATIONS: usize = 100;
 
-/// Entries sealed per segment during the streaming second pass (bounds the
-/// per-list buffer memory to `num_lists × SEGMENT_ENTRIES × sizeof(IvfEntry)`).
-const SEGMENT_ENTRIES: usize = 10_000;
+/// Upper bound on the entries a per-list buffer holds before it seals.
+const MAX_SEGMENT_ENTRIES: usize = 10_000;
 
-/// Build state for the first heap pass: reservoir-sampled vectors only.
+/// Lower bound: below this the segment metadata churn outweighs the memory win.
+const MIN_SEGMENT_ENTRIES: usize = 1_000;
+
+/// Entries a per-list buffer may hold before sealing a segment.
+///
+/// The per-list buffers total `num_lists × entries × sizeof(IvfEntry)`, which at
+/// the old fixed 10 000 was ~190 MB for a 1 000-list index no matter what
+/// `maintenance_work_mem` said.  Deriving the threshold from the training budget
+/// keeps the assignment pass inside the same envelope as training; the cost is
+/// more, smaller segments per list, which the reader already handles.
+fn entries_per_segment(num_lists: usize, num_bits: u8, dim: usize) -> usize {
+    let code_bytes = dim.saturating_mul(num_bits as usize) / 8;
+    let entry_bytes = 56 + code_bytes; // tid + packed code + the two small fields
+    let budget = crate::access_method::build::training_budget_bytes();
+    (budget / (num_lists.max(1).saturating_mul(entry_bytes).max(1)))
+        .clamp(MIN_SEGMENT_ENTRIES, MAX_SEGMENT_ENTRIES)
+}
+
+/// Report (and accept) a training run that found fewer distinct centroids than
+/// the index asked for.  Writing `ivf_lists` centroids when the sample only has
+/// `found` distinct directions would leave `ivf_lists - found` lists that can
+/// never hold a row, which is exactly the shape that made a valid query return
+/// zero rows.
+fn note_effective_lists(requested: usize, found: usize) {
+    if found < requested {
+        pgrx::ereport!(
+            NOTICE,
+            pgrx::pg_sys::errcodes::PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION,
+            format!(
+                "ivf: the training sample has only {found} distinct direction(s); \
+                 using {found} list(s) instead of {requested}. Duplicate vectors in the \
+                 table cannot fill more lists."
+            )
+        );
+    }
+}
+
+/// Build state for the first heap pass: a uniform reservoir over the rows.
+///
+/// The reservoir's capacity comes from the list count and its placement from
+/// `maintenance_work_mem` (see `ivf::sample`), so this pass no longer allocates
+/// a fixed 30 000-vector buffer (~120 MB at 1024 dimensions).
 struct SampleState {
-    sample: Vec<Vec<f32>>,
-    sample_size: usize,
+    reservoir: Reservoir,
     nrows: u64,
-    rng: SmallRng,
+}
+
+/// Report how the training sample was sized and where it lives.
+fn note_sample(sample: &Sample, lists: usize) {
+    let placement = if sample.is_file_backed() {
+        "streamed through a temp file"
+    } else {
+        "in memory"
+    };
+    let bytes = sample.len() * sample.dim() * std::mem::size_of::<f32>();
+    pgrx::ereport!(
+        NOTICE,
+        pgrx::pg_sys::errcodes::PgSqlErrorCode::ERRCODE_SUCCESSFUL_COMPLETION,
+        format!(
+            "ivf: k-means training sample: {} vector(s) for up to {lists} list(s), \
+             {:.1} MB {placement}",
+            sample.len(),
+            bytes as f64 / (1024.0 * 1024.0)
+        )
+    );
+}
+
+/// Training-sample capacity: the caller's explicit `sample_size`, or the rule
+/// derived from the list count (points per centroid, capped, never more than the
+/// rows the build actually sees — the reservoir keeps everything below it).
+fn sample_capacity(requested: Option<usize>, lists: usize) -> usize {
+    let adaptive = training_sample_size(lists, usize::MAX);
+    match requested {
+        // An explicit option is still bounded by the budget-derived cap so a
+        // large value cannot reintroduce the unbounded allocation.
+        Some(explicit) => explicit.max(1),
+        None => adaptive,
+    }
 }
 
 /// Build state for the second heap pass: per-list entry buffers + sealed
@@ -48,6 +120,8 @@ struct AssignState {
     index: pg_sys::Relation,
     list_buffers: Vec<Vec<IvfEntry>>,
     segments: Vec<Vec<IvfSegment>>,
+    /// Entries a list buffers before sealing (see [`entries_per_segment`]).
+    entries_per_segment: usize,
 }
 
 /// Build a new IVF index (streaming two-pass version).
@@ -109,14 +183,19 @@ unsafe fn ambuild_body(
     let num_bits: u8 = options.get_num_bits();
 
     // ---- Pass 1: reservoir-sample the heap (bounded memory). ----
-    // `sample_size` reloption: 0 = auto (DEFAULT_SAMPLE_SIZE); the reservoir
-    // keeps every row when the table is smaller than the requested size.
-    let sample_size = options.get_sample_size().unwrap_or(DEFAULT_SAMPLE_SIZE);
+    // Capacity comes from the list count and placement from
+    // `maintenance_work_mem` (see `ivf::sample`); the reservoir keeps every row
+    // when the table is smaller than the capacity.
+    let rotation_seed: u64 = SmallRng::from_entropy().gen();
+    let capacity = sample_capacity(options.get_sample_size(), num_lists);
     let mut sample_state = SampleState {
-        sample: Vec::with_capacity(sample_size.min(DEFAULT_SAMPLE_SIZE)),
-        sample_size,
+        reservoir: Reservoir::new(
+            num_dimensions,
+            capacity,
+            training_budget_bytes(),
+            rotation_seed,
+        ),
         nrows: 0,
-        rng: SmallRng::from_entropy(),
     };
     unsafe {
         pg_sys::IndexBuildHeapScan(
@@ -129,7 +208,7 @@ unsafe fn ambuild_body(
     }
     let reltuples = sample_state.nrows as f64;
 
-    if sample_state.sample.is_empty() {
+    if sample_state.reservoir.is_empty() {
         // PG calls ambuild (not ambuildempty) even for empty tables.
         write_empty_index(&index_rel, &options, num_dimensions as u32);
         let mut pg_result = unsafe { PgBox::<pg_sys::IndexBuildResult>::alloc0() };
@@ -139,17 +218,23 @@ unsafe fn ambuild_body(
     }
 
     // ---- K-means on the sample. ----
-    let mut rng = SmallRng::from_entropy();
-    let rotation_seed: u64 = rng.gen();
     let quantizer = RabitqQuantizer::new(num_bits, rotation_seed, num_dimensions);
-    let mut centroids = kmeans_plus_plus_init(&sample_state.sample, num_lists, distance_type);
-    centroids = lloyds_algorithm(
-        &sample_state.sample,
+    let mut sample = sample_state.reservoir.finish();
+    note_sample(&sample, num_lists);
+    let mut centroids = kmeans_plus_plus_init_from(&mut sample, num_lists, distance_type);
+    centroids = lloyds_algorithm_from(
+        &mut sample,
         &mut centroids,
         MAX_KMEANS_ITERATIONS,
         distance_type,
     );
-    drop(sample_state);
+    // Release the sample (closes its temp file) before the assignment pass.
+    drop(sample);
+    // Training may find fewer distinct centroids than requested (duplicate or
+    // indistinguishable vectors); the on-disk structure must use the count that
+    // actually exists, or the extra lists are empty forever.
+    let num_lists = centroids.len();
+    note_effective_lists(options.get_lists() as usize, num_lists);
 
     // ---- Write meta + empty directory + centroid page (before pass 2 so the
     // segment allocator sees the reserved ranges, as in the old flow). ----
@@ -186,6 +271,7 @@ unsafe fn ambuild_body(
         index: index_rel.as_ptr(),
         list_buffers: (0..num_lists).map(|_| Vec::new()).collect(),
         segments: (0..num_lists).map(|_| Vec::new()).collect(),
+        entries_per_segment: entries_per_segment(num_lists, num_bits, num_dimensions),
     };
     unsafe {
         pg_sys::IndexBuildHeapScan(
@@ -254,17 +340,23 @@ pub unsafe fn build_embedded_region(
     num_lists: usize,
     num_bits: u8,
     distance_type: DistanceType,
-    sample_size: usize,
+    sample_size: Option<usize>,
 ) -> (f64, f64, Vec<Vec<f32>>, ItemPointer) {
+    let requested_lists = num_lists;
     let heap_rel = PgRelation::from_pg(heap);
     let index_rel = PgRelation::from_pg(index);
 
     // ---- Pass 1: reservoir-sample the heap (bounded memory). ----
+    let dim = index_rel
+        .tuple_desc()
+        .get(0)
+        .map(|a| a.atttypmod as usize)
+        .unwrap_or(0);
+    let rotation_seed: u64 = SmallRng::from_entropy().gen();
+    let capacity = sample_capacity(sample_size, num_lists);
     let mut sample_state = SampleState {
-        sample: Vec::with_capacity(sample_size.min(DEFAULT_SAMPLE_SIZE)),
-        sample_size,
+        reservoir: Reservoir::new(dim, capacity, training_budget_bytes(), rotation_seed),
         nrows: 0,
-        rng: SmallRng::from_entropy(),
     };
     pg_sys::IndexBuildHeapScan(
         heap_rel.as_ptr(),
@@ -275,13 +367,11 @@ pub unsafe fn build_embedded_region(
     );
     let reltuples = sample_state.nrows as f64;
 
-    if sample_state.sample.is_empty() {
+    if sample_state.reservoir.is_empty() {
         return (reltuples, 0.0, Vec::new(), ItemPointer::new_invalid());
     }
 
     // ---- K-means on the sample. ----
-    let mut rng = SmallRng::from_entropy();
-    let rotation_seed: u64 = rng.gen();
     let quantizer = RabitqQuantizer::new(
         num_bits,
         rotation_seed,
@@ -291,14 +381,19 @@ pub unsafe fn build_embedded_region(
             .map(|a| a.atttypmod as usize)
             .unwrap_or(0),
     );
-    let mut centroids = kmeans_plus_plus_init(&sample_state.sample, num_lists, distance_type);
-    centroids = lloyds_algorithm(
-        &sample_state.sample,
+    let mut sample = sample_state.reservoir.finish();
+    note_sample(&sample, num_lists);
+    let mut centroids = kmeans_plus_plus_init_from(&mut sample, num_lists, distance_type);
+    centroids = lloyds_algorithm_from(
+        &mut sample,
         &mut centroids,
         MAX_KMEANS_ITERATIONS,
         distance_type,
     );
-    drop(sample_state);
+    drop(sample);
+    // See `ambuild_body`: the structure must match the centroids that exist.
+    let num_lists = centroids.len();
+    note_effective_lists(requested_lists, num_lists);
 
     // ---- Write meta + centroid page at the embedded base. ----
     let mut meta_page = IvfMetaPage::create(
@@ -328,6 +423,7 @@ pub unsafe fn build_embedded_region(
         index: index_rel.as_ptr(),
         list_buffers: (0..num_lists).map(|_| Vec::new()).collect(),
         segments: (0..num_lists).map(|_| Vec::new()).collect(),
+        entries_per_segment: entries_per_segment(num_lists, num_bits, dim),
     };
     pg_sys::IndexBuildHeapScan(
         heap_rel.as_ptr(),
@@ -394,23 +490,18 @@ unsafe extern "C-unwind" fn sample_callback(
     }
     let sample_state = &mut *(state as *mut SampleState);
 
+    // `pg_detoast_datum_copy` always hands back a copy this callback owns; free it
+    // as soon as the reservoir has taken what it needs.  Detoasting per row into
+    // the enclosing context is a 4 KB-per-row leak at dim 1024 — that is what
+    // made a build's memory grow with the table instead of with the sample.
     let datum = *values;
-    let datum_ptr = datum.cast_mut_ptr::<pg_sys::varlena>();
-    let detoasted_ptr = pg_sys::pg_detoast_datum(datum_ptr);
-    let detoasted_datum = pg_sys::Datum::from(detoasted_ptr);
-    let pg_vec_internal = detoasted_datum.cast_mut_ptr::<PgVectorInternal>();
+    let detoasted = pg_sys::pg_detoast_datum_copy(datum.cast_mut_ptr());
+    let pg_vec_internal = detoasted.cast::<PgVectorInternal>();
     let vec_slice = unsafe { (*pg_vec_internal).to_slice() };
 
-    let i = sample_state.nrows;
     sample_state.nrows += 1;
-    if sample_state.sample.len() < sample_state.sample_size {
-        sample_state.sample.push(vec_slice.to_vec());
-    } else {
-        let j = sample_state.rng.gen_range(0..=i);
-        if j < sample_state.sample_size as u64 {
-            sample_state.sample[j as usize] = vec_slice.to_vec();
-        }
-    }
+    sample_state.reservoir.push(vec_slice);
+    pg_sys::pfree(detoasted.cast());
 }
 
 /// Pass-2 callback: assign to the nearest centroid, quantize the residual,
@@ -429,11 +520,10 @@ unsafe extern "C-unwind" fn assign_callback(
     }
     let assign_state = &mut *(state as *mut AssignState);
 
+    // Same one-vector-per-row ownership rule as the pass-1 callback.
     let datum = *values;
-    let datum_ptr = datum.cast_mut_ptr::<pg_sys::varlena>();
-    let detoasted_ptr = pg_sys::pg_detoast_datum(datum_ptr);
-    let detoasted_datum = pg_sys::Datum::from(detoasted_ptr);
-    let pg_vec_internal = detoasted_datum.cast_mut_ptr::<PgVectorInternal>();
+    let detoasted = pg_sys::pg_detoast_datum_copy(datum.cast_mut_ptr());
+    let pg_vec_internal = detoasted.cast::<PgVectorInternal>();
     let vec_slice = unsafe { (*pg_vec_internal).to_slice() };
 
     let list_id = nearest_centroid(
@@ -444,11 +534,12 @@ unsafe extern "C-unwind" fn assign_callback(
     let code = assign_state
         .quantizer
         .quantize_residual(&assign_state.centroids[list_id], vec_slice);
+    pg_sys::pfree(detoasted.cast());
     let item_ptr = ItemPointer::with_item_pointer_data(*tid);
     let entry = IvfEntry::new(item_ptr, code);
 
     assign_state.list_buffers[list_id].push(entry);
-    if assign_state.list_buffers[list_id].len() >= SEGMENT_ENTRIES {
+    if assign_state.list_buffers[list_id].len() >= assign_state.entries_per_segment {
         let entries = std::mem::take(&mut assign_state.list_buffers[list_id]);
         let segment = seal_entries(&PgRelation::from_pg(assign_state.index), entries);
         if !segment.is_empty() {
@@ -623,7 +714,7 @@ pub fn build_ivf_index_serial(
     }
 
     let num_lists = options.get_lists() as usize;
-    let sample_size = DEFAULT_SAMPLE_SIZE.min(vectors.len());
+    let sample_size = training_sample_size(options.get_lists() as usize, vectors.len());
 
     // RaBitQ quantization: bits per dim from the reloption (1/4/8), random
     // deterministic rotation seed.

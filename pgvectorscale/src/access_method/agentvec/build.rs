@@ -196,7 +196,9 @@ unsafe fn ambuild_body(
             options.get_ivf_lists() as usize,
             options.get_rabitq_bits(),
             distance_type,
-            30_000,
+            // `None`: the training-sample size is derived from the list count
+            // and `maintenance_work_mem`, not configured (see docs/ivfrq.md §3).
+            None,
         );
 
     let bulk_segment_id = if indtuples > 0.0 {

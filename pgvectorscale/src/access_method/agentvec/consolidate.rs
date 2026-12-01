@@ -21,12 +21,16 @@ use crate::access_method::agentvec::directory::{
 use crate::access_method::agentvec::meta_page::AgentVecMetaPage;
 use crate::access_method::agentvec::options::TSVAgentVecOptions;
 use crate::access_method::agentvec::router;
+use crate::access_method::build::training_budget_bytes;
 use crate::access_method::distance::{preprocess_cosine, DistanceType};
-use crate::access_method::ivf::centroid::{kmeans_plus_plus_init, lloyds_algorithm};
+use crate::access_method::ivf::centroid::{
+    kmeans_plus_plus_init_from, lloyds_algorithm_from, training_sample_size,
+};
 use crate::access_method::ivf::centroid_page::IvfCentroidPage;
 use crate::access_method::ivf::entry::{seal_entries, IvfEntry};
 use crate::access_method::ivf::list_directory::IvfListDirectory;
 use crate::access_method::ivf::meta_page::{IvfMetaPage, IVF_STANDALONE_BASE};
+use crate::access_method::ivf::sample::{Reservoir, VectorSource};
 use crate::access_method::ivf::segment::{IvfListHeader, IvfSegmentList};
 use crate::access_method::ivf::simd::find_nearest_centroids;
 use crate::access_method::quantization::rabitq::RabitqQuantizer;
@@ -85,20 +89,39 @@ pub(super) unsafe fn consolidate_inner(index: &PgRelation) -> i64 {
     let support = crate::access_method::hnswsq::utils::init_support(index.as_ptr(), base);
     let distance_type = meta.get_distance_type();
     let dim = meta.get_num_dimensions() as usize;
-    let inline_rows =
-        crate::access_method::hnswsq::utils::collect_elements(index.as_ptr(), base, &support);
-    let rows: Vec<(pg_sys::ItemPointerData, Vec<f32>)> = if support.precision.needs_calibration() {
-        inline_rows
-            .into_iter()
-            .filter_map(|(tid, _)| {
-                super::insert::fetch_heap_vector(index, tid, dim, distance_type).map(|v| (tid, v))
-            })
-            .collect()
-    } else {
-        inline_rows
-    };
+    let needs_calibration = support.precision.needs_calibration();
+    let mut rng = SmallRng::from_entropy();
 
-    if rows.is_empty() {
+    // Pass 1: sample the live rows into the reservoir.  The region is walked
+    // rather than collected, so the segment's rows never have to be resident;
+    // the reservoir sizes itself from the list count and `maintenance_work_mem`
+    // (see `ivf::sample`).
+    let mut reservoir = Reservoir::new(
+        dim,
+        training_sample_size(options.get_ivf_lists() as usize, usize::MAX),
+        training_budget_bytes(),
+        rng.gen(),
+    );
+    let mut num_rows = 0u64;
+    unsafe {
+        crate::access_method::hnswsq::utils::for_each_element(
+            index.as_ptr(),
+            base,
+            &support,
+            |tid, vector| {
+                if needs_calibration
+                    && super::insert::fetch_heap_vector(index, tid, dim, distance_type).is_none()
+                {
+                    return true;
+                }
+                reservoir.push(vector);
+                num_rows += 1;
+                true
+            },
+        );
+    }
+
+    if num_rows == 0 {
         // Nothing live: just retire the source.
         AgentVecMetaPage::update(index, |m| {
             let mut directory = m.load_directory(index);
@@ -111,26 +134,61 @@ pub(super) unsafe fn consolidate_inner(index: &PgRelation) -> i64 {
         return 0;
     }
 
-    // Train centroids on a bounded sample, assign, and RaBitQ-encode.
+    // Train centroids on the bounded sample, assign, and RaBitQ-encode.
     let lists = options.get_ivf_lists() as usize;
     let num_bits = options.get_rabitq_bits();
-    let mut rng = SmallRng::from_entropy();
     let rotation_seed: u64 = rng.gen();
 
-    let sample = reservoir_sample(&rows, (lists * 256).min(30_000).max(16));
-    let mut centroids = kmeans_plus_plus_init(&sample, lists, distance_type);
-    centroids = lloyds_algorithm(&sample, &mut centroids, 25, distance_type);
+    // Training decides how many lists the segment really has: on a segment of
+    // duplicate vectors k-means++ finds a single distinct direction, and writing
+    // `lists` centroids anyway would leave the rest permanently empty (a scan
+    // probing only those returns zero rows).
+    let mut sample = reservoir.finish();
+    let mut centroids = kmeans_plus_plus_init_from(&mut sample, lists, distance_type);
+    centroids = lloyds_algorithm_from(&mut sample, &mut centroids, 25, distance_type);
+    drop(sample);
+    let lists = centroids.len();
+    if lists == 0 {
+        // Nothing to train on; retire the source without publishing a segment.
+        AgentVecMetaPage::update(index, |m| {
+            let mut directory = m.load_directory(index);
+            if let Some(seg) = directory.get_mut(source_id) {
+                seg.state = SegmentState::Retired as u8;
+            }
+            let (ptr, blocks) = directory.store(index);
+            m.set_directory(ptr, blocks);
+        });
+        return 0;
+    }
 
     let quantizer = RabitqQuantizer::new(num_bits, rotation_seed, dim);
     let mut per_list: Vec<Vec<IvfEntry>> = (0..lists).map(|_| Vec::new()).collect();
-    for (tid, vec) in &rows {
-        let nearest = find_nearest_centroids(vec, &centroids, distance_type, 1);
-        let list_id = nearest[0];
-        let code = quantizer.quantize_residual(&centroids[list_id], vec);
-        per_list[list_id].push(IvfEntry::new(
-            ItemPointer::with_item_pointer_data(*tid),
-            code,
-        ));
+    // Pass 2: assign each live row to its nearest centroid and quantize the
+    // residual.  Same region walk, no rows held between the passes.
+    unsafe {
+        crate::access_method::hnswsq::utils::for_each_element(
+            index.as_ptr(),
+            base,
+            &support,
+            |tid, vector| {
+                let vector = if needs_calibration {
+                    match super::insert::fetch_heap_vector(index, tid, dim, distance_type) {
+                        Some(v) => v,
+                        None => return true,
+                    }
+                } else {
+                    vector.to_vec()
+                };
+                let nearest = find_nearest_centroids(&vector, &centroids, distance_type, 1);
+                let list_id = nearest[0];
+                let code = quantizer.quantize_residual(&centroids[list_id], &vector);
+                per_list[list_id].push(IvfEntry::new(
+                    ItemPointer::with_item_pointer_data(tid),
+                    code,
+                ));
+                true
+            },
+        );
     }
 
     let (ivf_base, list_directory_pointer) = build_ivf_segment(
@@ -156,7 +214,6 @@ pub(super) unsafe fn consolidate_inner(index: &PgRelation) -> i64 {
 
     // Publish: retire the source and add the new WARM segment in ONE
     // directory republication.
-    let num_rows = rows.len() as u64;
     AgentVecMetaPage::update(index, |m| {
         let mut directory = m.load_directory(index);
         let epoch = m.bump_epoch();
@@ -270,64 +327,66 @@ unsafe fn build_ivf_segment(
 /// Only indices are held while scanning: an evicted row never has its vector
 /// copied, so the deep copies are bounded by `want` (the surviving sample)
 /// instead of by the number of replacements (≈ `want · ln(n/want)`).
-fn reservoir_sample(rows: &[(pg_sys::ItemPointerData, Vec<f32>)], want: usize) -> Vec<Vec<f32>> {
-    let mut sample: Vec<usize> = Vec::with_capacity(want);
-    let mut rng = SmallRng::from_entropy();
-    for i in 0..rows.len() {
-        if sample.len() < want {
-            sample.push(i);
-        } else {
-            let j = rng.gen_range(0..=i);
-            if j < want {
-                sample[j] = i;
-            }
-        }
-    }
-    sample.into_iter().map(|i| rows[i].1.clone()).collect()
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn rows(n: usize) -> Vec<(pg_sys::ItemPointerData, Vec<f32>)> {
-        (0..n)
-            .map(|i| {
-                (
-                    pg_sys::ItemPointerData::default(),
-                    vec![i as f32, -(i as f32)],
-                )
-            })
-            .collect()
+    /// Collect the whole content of a training sample.
+    fn sample_values(reservoir: Reservoir) -> Vec<Vec<f32>> {
+        let dim = 2usize;
+        let mut sample = reservoir.finish();
+        let mut out = Vec::new();
+        let mut buf = Vec::new();
+        let mut start = 0usize;
+        while sample.read_chunk(start, 7, &mut buf) > 0 {
+            out.extend(buf.chunks(dim).map(|r| r.to_vec()));
+            start += buf.len() / dim;
+        }
+        out
     }
 
-    /// The sample is exactly the reservoir size, is drawn from the input
-    /// verbatim, and keeps everything when the input is smaller than `want`.
+    fn row(i: usize) -> Vec<f32> {
+        vec![i as f32, -(i as f32)]
+    }
+
+    /// The consolidation path's sampler (the shared `Reservoir`) keeps exactly
+    /// its capacity, draws rows from the input verbatim, and keeps everything
+    /// when the input is smaller than the capacity.
     #[test]
-    fn test_reservoir_sample_is_bounded_and_faithful() {
-        let all = rows(1_000);
-        let sample = reservoir_sample(&all, 8);
+    fn test_consolidation_sample_is_bounded_and_faithful() {
+        let mut reservoir = Reservoir::new(2, 8, usize::MAX, 1234);
+        for i in 0..1_000 {
+            reservoir.push(&row(i));
+        }
+        let sample = sample_values(reservoir);
         assert_eq!(sample.len(), 8);
-        for vec in &sample {
-            let i = vec[0] as usize;
-            assert!(i < all.len(), "sample row {i} is not from the input");
-            assert_eq!(all[i].1, *vec, "sampled vector was altered");
+        for vector in &sample {
+            let i = vector[0] as usize;
+            assert!(i < 1_000, "sample row {i} is not from the input");
+            assert_eq!(row(i), *vector, "sampled vector was altered");
         }
 
-        let small = reservoir_sample(&all[..3], 8);
-        assert_eq!(small.len(), 3, "a short input is kept entirely");
+        // A short input is kept entirely.
+        let mut small = Reservoir::new(2, 8, usize::MAX, 1234);
+        for i in 0..3 {
+            small.push(&row(i));
+        }
+        assert_eq!(sample_values(small).len(), 3);
     }
 
-    /// Algorithm R must reach rows beyond the reservoir's initial fill: with
-    /// 1000 rows and `want = 4`, every sample drawn from only the first 64 rows
-    /// is a ≈ 1e-5 event, so 64 draws without a single later row would mean the
-    /// replacement step is dead.
+    /// Algorithm R must reach rows beyond the initial fill: with 1000 rows and a
+    /// capacity of 4, a sample drawn from only the first 64 rows is a ≈1e-5
+    /// event, so 64 draws without a later row would mean replacement is dead.
     #[test]
-    fn test_reservoir_sample_replaces() {
-        let all = rows(1_000);
+    fn test_consolidation_sample_replaces() {
         let mut saw_late_row = false;
-        for _ in 0..64 {
-            if reservoir_sample(&all, 4).iter().any(|v| v[0] >= 64.0) {
+        for seed in 0..64u64 {
+            let mut reservoir = Reservoir::new(2, 4, usize::MAX, seed);
+            for i in 0..1_000 {
+                reservoir.push(&row(i));
+            }
+            if sample_values(reservoir).iter().any(|v| v[0] >= 64.0) {
                 saw_late_row = true;
                 break;
             }

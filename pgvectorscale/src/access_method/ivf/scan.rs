@@ -18,7 +18,7 @@ use crate::access_method::ivf::list_directory::IvfListDirectory;
 use crate::access_method::ivf::meta_page::{IvfMetaPage, IVF_STANDALONE_BASE};
 use crate::access_method::ivf::options::{IVF_PROBES, IVF_TOP_K};
 use crate::access_method::ivf::segment::{IvfListHeader, IvfSegmentList};
-use crate::access_method::ivf::simd::find_nearest_centroids;
+use crate::access_method::ivf::simd::find_probe_lists;
 use crate::access_method::pg_vector::PgVectorInternal;
 use crate::access_method::quantization::rabitq::{RabitqFastScan, RabitqQuantizer};
 use crate::util::buffer::AdvisoryLockGuard;
@@ -334,12 +334,17 @@ pub unsafe extern "C-unwind" fn amgettuple(
         };
         let list_directory = IvfListDirectory::load(&index_rel, IVF_STANDALONE_BASE);
 
-        // Step 1: find nearest centroids (which lists to probe)
-        let nearest = find_nearest_centroids(
+        // Step 1: find nearest centroids (which lists to probe).  Lists that
+        // hold no entries are ranked behind populated ones: probing nothing but
+        // empty lists returns zero tuples from a valid plan over a populated
+        // segment, which is silent and looks like a planner problem.
+        let live = list_directory.live_lists(&index_rel, scan_state.probes);
+        let nearest = find_probe_lists(
             &scan_state.query,
             &centroid_page.centroids,
             distance_type,
             scan_state.probes,
+            &live,
         );
 
         // Step 2: visit every estimated candidate of the probed lists; the AM

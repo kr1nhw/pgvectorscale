@@ -1414,4 +1414,101 @@ mod tests {
         }
         Ok(())
     }
+
+    /// C-13: an IVF index over **duplicate vectors** must not return zero rows.
+    ///
+    /// The training sample collapses to a single distinct direction, so every
+    /// centroid distance is identical.  Ranking purely by distance then picks an
+    /// arbitrary subset of the (empty) lists, and the scan returns no tuples with
+    /// no error — a valid plan over a populated segment.  Every
+    /// `(ivf_lists, ivf_probes)` pair must return rows here.
+    #[pg_test]
+    fn test_agentvec_duplicate_vectors_never_return_zero_rows() -> spi::Result<()> {
+        Spi::run(
+            "CREATE TABLE t_av_dup(id int primary key, v vector(16));
+             -- 500 copies of one vector: k-means++ can only find one direction.
+             INSERT INTO t_av_dup
+                SELECT g, ('[' || repeat('0.25,', 15) || '0.25]')::vector
+                  FROM generate_series(1, 500) AS g;",
+        )?;
+        force_index_scan();
+
+        for lists in [2usize, 10, 20] {
+            for probes in 1..=lists.min(6) {
+                Spi::run(&format!(
+                    "DROP INDEX IF EXISTS idx_av_dup;
+                     CREATE INDEX idx_av_dup ON t_av_dup USING agentvec (v vector_l2_ops)
+                        WITH (ivf_lists = {lists}, ivf_probes = {probes});"
+                ))?;
+                let got = search_ids(
+                    "t_av_dup",
+                    "v",
+                    "<->",
+                    "[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]",
+                    10,
+                );
+                assert_eq!(
+                    got.len(),
+                    10,
+                    "lists={lists} probes={probes}: duplicate-vector index returned \
+                     {} rows instead of 10",
+                    got.len()
+                );
+                // Determinism: the same query must return the same rows.
+                assert_eq!(
+                    got,
+                    search_ids(
+                        "t_av_dup",
+                        "v",
+                        "<->",
+                        "[0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]",
+                        10
+                    ),
+                    "lists={lists} probes={probes}: result set must be deterministic"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The same invariant on ordinary (distinct) data, so the C-13 guard cannot
+    /// regress normal behaviour: `probes == lists` stays exhaustive, and every
+    /// probe count returns `LIMIT` rows when there are enough candidates.
+    #[pg_test]
+    fn test_agentvec_every_probe_count_returns_limit_rows() -> spi::Result<()> {
+        let (rows, _queries) = gen_clustered(4, 60, 16, 0.6, 909090);
+        let values = rows
+            .iter()
+            .enumerate()
+            .map(|(i, v)| format!("({}, '{}')", i + 1, vec_literal(v)))
+            .collect::<Vec<_>>()
+            .join(",");
+        Spi::run(&format!(
+            "CREATE TABLE t_av_probe(id int primary key, v vector(16));
+             INSERT INTO t_av_probe VALUES {values};"
+        ))?;
+        force_index_scan();
+
+        let query = vec_literal(&vec![0.0f32; 16]);
+        for lists in [4usize, 10, 20] {
+            for probes in 1..=lists {
+                Spi::run(&format!(
+                    "DROP INDEX IF EXISTS idx_av_probe;
+                     CREATE INDEX idx_av_probe ON t_av_probe USING agentvec (v vector_l2_ops)
+                        WITH (ivf_lists = {lists}, ivf_probes = {probes});"
+                ))?;
+                let sql = format!(
+                    "SELECT count(*)::bigint FROM (
+                        SELECT id FROM t_av_probe ORDER BY v <-> '{query}' LIMIT 25
+                     ) s"
+                );
+                let got = Spi::get_one::<i64>(&sql)?.expect("count");
+                assert_eq!(
+                    got, 25,
+                    "lists={lists} probes={probes}: expected 25 rows, got {got}"
+                );
+            }
+        }
+        Ok(())
+    }
 }

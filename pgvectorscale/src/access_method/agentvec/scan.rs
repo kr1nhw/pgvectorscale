@@ -407,11 +407,16 @@ unsafe fn compute_results(scan: pg_sys::IndexScanDesc, state: &mut AgentVecScanS
                     );
 
                 let probes = options.get_ivf_probes() as usize;
-                let nearest = crate::access_method::ivf::simd::find_nearest_centroids(
+                // Lists with no entries rank behind populated ones, so the probe
+                // set can never be all-empty (a valid plan over a populated
+                // segment otherwise returns zero rows with no error).
+                let live = list_directory.live_lists(&index_rel, probes);
+                let nearest = crate::access_method::ivf::simd::find_probe_lists(
                     &state.query,
                     &centroid_page.centroids,
                     meta.get_distance_type(),
                     probes,
+                    &live,
                 );
                 // The RaBitQ estimate is not a guaranteed lower bound, so it
                 // cannot be the executor's orderby hint ("index returned
@@ -515,10 +520,17 @@ unsafe fn compute_results(scan: pg_sys::IndexScanDesc, state: &mut AgentVecScanS
     // tuple it pulls while reordering and dereferences `xs_orderbyvals`
     // (NULL for exact tuples) — a bulk IVF segment (exact emission-time
     // rerank) plus a quantized HOT segment in one scan segfaults otherwise.
-    // When any candidate is approximate, downgrade the whole stream: the
-    // exact distances stay exact, they just become orderby hints.
+    //
+    // When any candidate is approximate, the whole stream is downgraded and the
+    // published value becomes an orderby *hint* the executor checks against its
+    // own recomputation.  The hint must therefore never exceed the true distance:
+    // an "exact" value computed here is not bit-identical to what the executor's
+    // operator computes (different summation order), so on exact ties it can be
+    // an ulp larger — and the executor then raises "index returned tuples in
+    // wrong order".  `-inf` is the one value that is always a safe bound.
     if state.results.iter().any(|(_, _, exact)| !exact) {
         for entry in state.results.iter_mut() {
+            entry.0 = f64::NEG_INFINITY;
             entry.2 = false;
         }
     }

@@ -390,6 +390,29 @@ pub unsafe fn collect_elements(
     base: pg_sys::BlockNumber,
     support: &Support,
 ) -> Vec<(pg_sys::ItemPointerData, Vec<f32>)> {
+    let mut out: Vec<(pg_sys::ItemPointerData, Vec<f32>)> = Vec::new();
+    for_each_element(index, base, support, |tid, vector| {
+        out.push((tid, vector.to_vec()));
+        true
+    });
+    out
+}
+
+/// Visit every live element of an embedded region, decoding inline.
+///
+/// The callback receives the heap TID and the decoded vector (borrowed from the
+/// page scratch buffer, so it must be copied to be kept) and returns whether to
+/// keep going.  Iterating rather than collecting is what lets a consumer make
+/// several passes over the same region — the consolidation path samples in one
+/// pass and assigns in another — without holding every row in memory.
+pub unsafe fn for_each_element<F>(
+    index: pg_sys::Relation,
+    base: pg_sys::BlockNumber,
+    support: &Support,
+    mut f: F,
+) where
+    F: FnMut(pg_sys::ItemPointerData, &[f32]) -> bool,
+{
     let head = {
         let buf = pg_sys::ReadBuffer(index, metapage_block(base));
         pg_sys::LockBuffer(buf, pg_sys::BUFFER_LOCK_SHARE as i32);
@@ -399,16 +422,20 @@ pub unsafe fn collect_elements(
         head
     };
 
-    let mut out: Vec<(pg_sys::ItemPointerData, Vec<f32>)> = Vec::new();
     let mut blkno = head;
     let vec_bytes = support.codec.vector_bytes();
     let mut scratch = vec![0.0f32; support.codec.dim()];
     while blkno != pg_sys::InvalidBlockNumber {
+        // A region walk of a large segment must be interruptible: the
+        // consolidation path runs inside either a backend or the maintenance
+        // worker, and neither has another interrupt point in this loop.
+        pgrx::check_for_interrupts!();
         let buf = pg_sys::ReadBuffer(index, blkno);
         pg_sys::LockBuffer(buf, pg_sys::BUFFER_LOCK_SHARE as i32);
         let page = pg_sys::BufferGetPage(buf);
         let maxoff = PageGetMaxOffsetNumber(page);
         let mut next = pg_sys::InvalidBlockNumber;
+        let mut stop = false;
         for off in 1..=maxoff as pg_sys::OffsetNumber {
             let item_id = PageGetItemId(page, off);
             if (*item_id).lp_len() == 0 {
@@ -423,13 +450,18 @@ pub unsafe fn collect_elements(
                 std::slice::from_raw_parts(item.add(ELEMENT_TUPLE_VECTOR_OFFSET), vec_bytes),
                 &mut scratch,
             );
-            out.push(((*tup).heaptid, scratch.clone()));
+            if !f((*tup).heaptid, &scratch) {
+                stop = true;
+                break;
+            }
         }
         next = (*page_opaque(page)).nextblkno;
         pg_sys::UnlockReleaseBuffer(buf);
+        if stop {
+            return;
+        }
         blkno = next;
     }
-    out
 }
 
 /// `HnswGetMetaPageInfo` — fetch m and/or the entry point from the metapage.
