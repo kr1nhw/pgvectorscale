@@ -616,23 +616,46 @@ pub unsafe fn seal_hot_and_open_new(index: &PgRelation, expected_hot_id: u64) ->
     sealed
 }
 
-/// Extract and validate a vector datum.
-pub unsafe fn extract_vector(datum: pg_sys::Datum, expected_dim: usize) -> Vec<f32> {
-    let detoasted = pg_sys::pg_detoast_datum_copy(datum.cast_mut_ptr());
+/// Copy a vector datum into `out`, reusing its allocation, and validate the
+/// dimension.
+///
+/// `pg_detoast_datum` hands back the input pointer untouched for a plain,
+/// uncompressed varlena — the common case for a vector that fits the heap
+/// tuple — so only a toasted or compressed datum costs an allocation, and that
+/// copy is ours to free.  `pg_detoast_datum_copy` copies unconditionally, and
+/// the copy was then followed by a `to_vec()`: two whole-vector copies per row,
+/// behind an ownership test that could never fire.
+pub unsafe fn extract_vector_into(datum: pg_sys::Datum, expected_dim: usize, out: &mut Vec<f32>) {
+    let raw = datum.cast_mut_ptr::<pg_sys::varlena>();
+    let detoasted = pg_sys::pg_detoast_datum(raw);
     let pg_vec = detoasted.cast::<PgVectorInternal>();
     let dim = (*pg_vec).dim as usize;
-    let vector = (*pg_vec).to_slice().to_vec();
-    // Some PostgreSQL builds return the original pointer for non-toasted
-    // data; only free what was actually copied.
-    if detoasted != datum.cast_mut_ptr() {
-        pg_sys::pfree(detoasted.cast());
-    }
     if dim != expected_dim {
+        if detoasted != raw {
+            pg_sys::pfree(detoasted.cast());
+        }
         error!(
             "agentvec: vector has {} dimensions, index expects {}",
             dim, expected_dim
         );
     }
+    out.clear();
+    out.extend_from_slice((*pg_vec).to_slice());
+    // Only a copy is ours; a plain varlena still belongs to the tuple whose
+    // slot is being read and must not be freed here.
+    if detoasted != raw {
+        pg_sys::pfree(detoasted.cast());
+    }
+}
+
+/// Extract and validate a vector datum into a fresh buffer.
+///
+/// The allocation-reusing form is [`extract_vector_into`]; this wrapper is for
+/// the single-row caller (the foreground insert), where one allocation per row
+/// does not justify a scratch buffer.
+pub unsafe fn extract_vector(datum: pg_sys::Datum, expected_dim: usize) -> Vec<f32> {
+    let mut vector = Vec::with_capacity(expected_dim);
+    extract_vector_into(datum, expected_dim, &mut vector);
     vector
 }
 
@@ -750,110 +773,141 @@ pub unsafe fn insert_entry(
     error!("agentvec: could not resolve a HOT segment to insert into");
 }
 
-/// Fetch the exact heap vector of a live row — the conversion source for
-/// calibrated HOT layouts, whose inline bytes clamp.  Returns `None` when the
-/// row is not visible to the active snapshot (deleted or updated away while
-/// the conversion ran).
-/// Prefetch the heap pages that a rerank pass is about to read.
+/// Reads the exact heap vector of a live row — the conversion source for
+/// calibrated HOT layouts, whose inline bytes clamp, and for the exact rerank.
 ///
-/// The candidates are scattered heap tids, so their reads are independent:
-/// issuing the prefetches up front lets the storage layer work on them in
-/// parallel instead of the scan stalling on one page at a time.  Prefetching
-/// is advisory — a page that arrives late (or is already cached) only costs
-/// the call.
-///
-/// The relation must be the *heap*: the index only stores tids, and
-/// `PrefetchBuffer` raises when a block lies beyond the end of the relation
-/// it is given.  Blocks past the current end (a tid whose row was removed by a
-/// rewrite) are skipped for the same reason.
-pub unsafe fn prefetch_heap_tids(index: &PgRelation, tids: impl Iterator<Item = ItemPointer>) {
-    // Neon's storage layer keeps its own local file cache and its prefetch path
-    // does not carry the per-page LSN bookkeeping the shared-buffer machinery
-    // expects: prefetching there panics the background writer
-    // ("[NEON_SMGR] Page N of relation ... is evicted with zero LSN").  The
-    // rerank still reads through the buffer manager, just without read-ahead.
-    #[cfg(feature = "neon")]
-    {
-        let _ = (index, tids);
-    }
-    #[cfg(not(feature = "neon"))]
-    {
+/// The heap relation is opened once and one `TTSOpsBufferHeapTuple` slot is
+/// reused for every row, because the callers are bulk readers: a bounded scan
+/// exact-reranks up to `search_candidates` scattered rows and consolidation
+/// walks a whole segment.  Doing `table_open`/`table_close` and
+/// `MakeSingleTupleTableSlot`/`ExecDropSingleTupleTableSlot` per row put one
+/// lock-table round trip and two pallocs on top of the `heap_fetch` the work
+/// actually needs.
+pub struct HeapVectorReader {
+    heap_rel: *mut pg_sys::RelationData,
+    slot: *mut pg_sys::TupleTableSlot,
+    /// The heap tuple's attnum of the indexed vector column, from the index
+    /// catalog's `indkey` (agentvec supports exactly one indexed column).  A
+    /// buffer-heap-tuple slot deforms with ITS descriptor, so it must be the
+    /// heap relation's descriptor, and the attnum must be the vector's position
+    /// in the heap tuple.
+    attnum: i32,
+    dim: usize,
+    distance_type: DistanceType,
+}
+
+impl HeapVectorReader {
+    pub unsafe fn new(index: &PgRelation, dim: usize, distance_type: DistanceType) -> Self {
         let heap_rel = pg_sys::table_open(
             (*(*index.as_ptr()).rd_index).indrelid,
             pg_sys::AccessShareLock as pg_sys::LOCKMODE,
         );
-        let nblocks =
-            pg_sys::RelationGetNumberOfBlocksInFork(heap_rel, pg_sys::ForkNumber::MAIN_FORKNUM);
-        for tid in tids {
-            if tid.is_valid() && tid.block_number < nblocks {
-                pg_sys::PrefetchBuffer(
-                    heap_rel,
-                    pg_sys::ForkNumber::MAIN_FORKNUM,
-                    tid.block_number,
-                );
-            }
-        }
-        pg_sys::table_close(heap_rel, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
-    }
-}
-
-pub unsafe fn fetch_heap_vector(
-    index: &PgRelation,
-    tid: pg_sys::ItemPointerData,
-    dim: usize,
-    distance_type: DistanceType,
-) -> Option<Vec<f32>> {
-    let heap_rel = pg_sys::table_open(
-        (*(*index.as_ptr()).rd_index).indrelid,
-        pg_sys::AccessShareLock as pg_sys::LOCKMODE,
-    );
-    let result = {
-        // The heap tuple's attnum of the indexed vector column, from the
-        // index catalog's indkey (agentvec supports exactly one indexed
-        // column).  A buffer-heap-tuple slot deforms with ITS descriptor, so
-        // it must be the heap relation's descriptor, and the attnum must be
-        // the vector's position in the heap tuple.
         let rd_index = (*index.as_ptr()).rd_index;
         let attnum = *(*rd_index).indkey.values.as_ptr() as i32;
         let slot =
             pg_sys::MakeSingleTupleTableSlot((*heap_rel).rd_att, &pg_sys::TTSOpsBufferHeapTuple);
+        Self {
+            heap_rel,
+            slot,
+            attnum,
+            dim,
+            distance_type,
+        }
+    }
+
+    /// Vector dimensions the index was built with.
+    pub fn dim(&self) -> usize {
+        self.dim
+    }
+
+    /// Copy the live row's vector into `out` (reusing its allocation) and
+    /// return `true`; `false` when the row is not visible to the active
+    /// snapshot — deleted, or updated away while the caller was working.
+    pub unsafe fn fetch_into(&self, tid: pg_sys::ItemPointerData, out: &mut Vec<f32>) -> bool {
         let mut htup: pg_sys::HeapTupleData = std::mem::zeroed();
         // PG18's heap_fetch reads the TID from the tuple's t_self.
         htup.t_self = tid;
         let mut buffer: pg_sys::Buffer = 0;
-        let got = pg_sys::heap_fetch(
-            heap_rel,
+        if !pg_sys::heap_fetch(
+            self.heap_rel,
             pg_sys::GetActiveSnapshot(),
             &mut htup,
             &mut buffer,
             true,
-        );
-        let out = if got {
-            // Transfer OUR heap_fetch pin to the slot (ExecStorePinnedBufferHeapTuple,
-            // transfer_pin=true): plain ExecStoreBufferHeapTuple pins the buffer
-            // AGAIN in PG17.11+/PG18, and the clear below then releases only that
-            // second pin — leaking the heap_fetch pin (one per fetched candidate,
-            // "resource was not closed" warnings at statement end).
-            pg_sys::ExecStorePinnedBufferHeapTuple(&mut htup, slot, buffer);
-            let mut isnull = false;
-            let datum = pg_sys::slot_getattr(slot, attnum, &mut isnull);
-            if isnull {
-                None
-            } else {
-                let mut vector = super::insert::extract_vector(datum, dim);
-                if distance_type == DistanceType::Cosine {
-                    preprocess_cosine(&mut vector);
-                }
-                Some(vector)
-            }
+        ) {
+            return false;
+        }
+        // Transfer OUR heap_fetch pin to the slot (ExecStorePinnedBufferHeapTuple,
+        // transfer_pin=true): plain ExecStoreBufferHeapTuple pins the buffer
+        // AGAIN in PG17.11+/PG18, and the clear below then releases only that
+        // second pin — leaking the heap_fetch pin (one per fetched candidate,
+        // "resource was not closed" warnings at statement end).
+        pg_sys::ExecStorePinnedBufferHeapTuple(&mut htup, self.slot, buffer);
+        let mut isnull = false;
+        let datum = pg_sys::slot_getattr(self.slot, self.attnum, &mut isnull);
+        let found = if isnull {
+            false
         } else {
-            None
+            extract_vector_into(datum, self.dim, out);
+            if self.distance_type == DistanceType::Cosine {
+                preprocess_cosine(out);
+            }
+            true
         };
-        // Release the slot's pin (the transferred heap_fetch pin) explicitly.
-        pg_sys::ExecClearTuple(slot);
-        pg_sys::ExecDropSingleTupleTableSlot(slot);
-        out
-    };
-    pg_sys::table_close(heap_rel, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
-    result
+        // Release the slot's pin (the transferred heap_fetch pin) explicitly,
+        // leaving the slot empty for the next row.
+        pg_sys::ExecClearTuple(self.slot);
+        found
+    }
+
+    /// Prefetch the heap pages a batch of candidates is about to read.
+    ///
+    /// The candidates are scattered heap tids, so their reads are independent:
+    /// issuing the prefetches up front lets the storage layer work on them in
+    /// parallel instead of the scan stalling on one page at a time.  Prefetching
+    /// is advisory — a page that arrives late (or is already cached) only costs
+    /// the call.  Hand the tids over in physical order (the rerank sorts them)
+    /// so the window covers the pages that are read next.
+    pub unsafe fn prefetch(&self, tids: impl Iterator<Item = ItemPointer>) {
+        // Neon's storage layer keeps its own local file cache and its prefetch
+        // path does not carry the per-page LSN bookkeeping the shared-buffer
+        // machinery expects: prefetching there panics the background writer
+        // ("[NEON_SMGR] Page N of relation ... is evicted with zero LSN").  The
+        // rerank still reads through the buffer manager, just without
+        // read-ahead — which is why it also walks the tids in physical order.
+        #[cfg(feature = "neon")]
+        {
+            let _ = (self, tids);
+        }
+        #[cfg(not(feature = "neon"))]
+        {
+            // The relation must be the *heap*: the index only stores tids, and
+            // `PrefetchBuffer` raises when a block lies beyond the end of the
+            // relation it is given.  Blocks past the current end (a tid whose
+            // row was removed by a rewrite) are skipped for the same reason.
+            let nblocks = pg_sys::RelationGetNumberOfBlocksInFork(
+                self.heap_rel,
+                pg_sys::ForkNumber::MAIN_FORKNUM,
+            );
+            for tid in tids {
+                if tid.is_valid() && tid.block_number < nblocks {
+                    pg_sys::PrefetchBuffer(
+                        self.heap_rel,
+                        pg_sys::ForkNumber::MAIN_FORKNUM,
+                        tid.block_number,
+                    );
+                }
+            }
+        }
+    }
+}
+
+impl Drop for HeapVectorReader {
+    fn drop(&mut self) {
+        unsafe {
+            pg_sys::ExecClearTuple(self.slot);
+            pg_sys::ExecDropSingleTupleTableSlot(self.slot);
+            pg_sys::table_close(self.heap_rel, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+        }
+    }
 }

@@ -1086,6 +1086,54 @@ mod tests {
         Ok(())
     }
 
+    /// A bounded (reranked) scan must return the same rows as the exhaustive
+    /// one, on both a HOT segment and a consolidated WARM one.
+    ///
+    /// The rerank walks its candidates in physical order (`(block, offset)`, so
+    /// the scattered reads become one ascending sweep) and recomputes each
+    /// distance from the heap vector, through one reader that reuses the heap
+    /// relation and tuple slot.  Neither the reordering nor the reused reader
+    /// may change the answer.
+    #[pg_test]
+    fn test_agentvec_rerank_agrees_with_exhaustive_scan() -> spi::Result<()> {
+        Spi::run(
+            "CREATE TABLE t_av_rr_exh(id int, v vector(8));
+             CREATE TABLE t_av_rr_bnd(id int, v vector(8));
+             CREATE INDEX idx_av_rr_exh ON t_av_rr_exh USING agentvec (v vector_l2_ops)
+                WITH (hot_segment_max_rows = 10);
+             CREATE INDEX idx_av_rr_bnd ON t_av_rr_bnd USING agentvec (v vector_l2_ops)
+                WITH (hot_segment_max_rows = 10, search_candidates = 1000);
+             INSERT INTO t_av_rr_exh
+                SELECT g, ('[' || g || ',0,0,0,0,0,0,0]')::vector FROM generate_series(1, 30) AS g;
+             INSERT INTO t_av_rr_bnd
+                SELECT g, ('[' || g || ',0,0,0,0,0,0,0]')::vector FROM generate_series(1, 30) AS g;",
+        )?;
+        force_index_scan();
+
+        let expected: Vec<i32> = (1..=8).collect();
+        let nearest =
+            |table: &str| search_ids(table, "v", "<->", "[0,0,0,0,0,0,0,0]", expected.len());
+        assert_eq!(nearest("t_av_rr_exh"), expected, "exhaustive scan, HOT");
+        assert_eq!(nearest("t_av_rr_bnd"), expected, "reranked scan, HOT");
+
+        // Convert the oldest sealed segment of each index, so both modes are
+        // also covered on the IVF-RaBitQ rerank path (the WARM segment holds
+        // ids 1-10, i.e. exactly the rows the query returns).
+        for index in ["idx_av_rr_exh", "idx_av_rr_bnd"] {
+            let converted =
+                Spi::get_one::<i64>(&format!("SELECT agentvec_consolidate('{index}')"))?
+                    .expect("converted");
+            assert_eq!(converted, 10, "the oldest sealed segment holds 10 rows");
+        }
+        assert_eq!(
+            nearest("t_av_rr_exh"),
+            expected,
+            "exhaustive scan, HOT+WARM"
+        );
+        assert_eq!(nearest("t_av_rr_bnd"), expected, "reranked scan, HOT+WARM");
+        Ok(())
+    }
+
     /// REINDEX rebuilds from the heap and produces the same answers.
     #[pg_test]
     fn test_agentvec_reindex() -> spi::Result<()> {

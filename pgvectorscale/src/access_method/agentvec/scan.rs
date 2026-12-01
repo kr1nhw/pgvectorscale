@@ -70,6 +70,45 @@ impl Ord for DistTid {
     }
 }
 
+/// Exact-rerank a bounded estimate heap and return the candidates to emit.
+///
+/// The candidates are read in *physical* order (`(block, offset)` sorted),
+/// because a rerank touches up to `search_candidates` scattered heap pages and
+/// an ascending sweep is what the OS page cache — and Neon's local file cache —
+/// can read ahead into on their own.  That is safe: the caller emits through a
+/// bounded top-k keyed by the exact distance computed here, so the order the
+/// candidates are read in cannot change which of them win.
+unsafe fn rerank_candidates(
+    reader: &super::insert::HeapVectorReader,
+    est_heap: BinaryHeap<DistTid>,
+    query: &[f32],
+    distance_type: DistanceType,
+) -> Vec<DistTid> {
+    // `into_vec` reuses the estimate heap's allocation: no second buffer for
+    // the sort, and the sort itself is over at most `search_candidates` items.
+    let mut ordered = est_heap.into_vec();
+    ordered.sort_unstable_by_key(|c| (c.tid.block_number, c.tid.offset));
+    reader.prefetch(ordered.iter().map(|c| c.tid));
+
+    let distance_fn = distance_type.get_distance_function();
+    let mut exact: Vec<DistTid> = Vec::with_capacity(ordered.len());
+    let mut vector: Vec<f32> = Vec::with_capacity(reader.dim());
+    for cand in ordered {
+        let mut tid_data = pg_sys::ItemPointerData::default();
+        cand.tid.to_item_pointer_data(&mut tid_data);
+        // A row that vanished since the index entry was written simply drops
+        // out; the tids of the other candidates are unaffected.
+        if reader.fetch_into(tid_data, &mut vector) {
+            exact.push(DistTid {
+                dist: distance_fn(query, &vector) as f64,
+                tid: cand.tid,
+                exact: true,
+            });
+        }
+    }
+    exact
+}
+
 /// Scan state for AgentVec index scans.
 pub struct AgentVecScanState {
     /// Exactly one order-by key is supported; empty means "no query".
@@ -204,6 +243,13 @@ unsafe fn compute_results(scan: pg_sys::IndexScanDesc, state: &mut AgentVecScanS
     // Reused across entries so the scan performs one allocation, not one per
     // candidate.
     let mut vector_scratch: Vec<f32> = Vec::with_capacity(dim);
+    // One heap reader for the whole scan: a bounded scan exact-reranks up to
+    // `search_candidates` scattered rows per reranked segment, and each of
+    // those used to open the heap and build a tuple slot of its own.  Only
+    // built for a bounded scan — the unbounded one emits estimates and never
+    // touches the heap.
+    let reader = bound
+        .map(|_| super::insert::HeapVectorReader::new(&index_rel, dim, meta.get_distance_type()));
 
     let mut push = |all: &mut Vec<(f64, ItemPointer, bool)>,
                     heap: &mut BinaryHeap<DistTid>,
@@ -321,26 +367,15 @@ unsafe fn compute_results(scan: pg_sys::IndexScanDesc, state: &mut AgentVecScanS
                             }
                         }
                     }
-                    super::insert::prefetch_heap_tids(&index_rel, est_heap.iter().map(|c| c.tid));
-                    for cand in est_heap {
-                        let mut tid_data = pg_sys::ItemPointerData::default();
-                        cand.tid.to_item_pointer_data(&mut tid_data);
-                        if let Some(vector) = super::insert::fetch_heap_vector(
-                            &index_rel,
-                            tid_data,
-                            dim,
+                    if let Some(reader) = reader.as_ref() {
+                        let reranked = rerank_candidates(
+                            reader,
+                            est_heap,
+                            &state.query,
                             meta.get_distance_type(),
-                        ) {
-                            let dist = distance_fn(&state.query, &vector);
-                            push(
-                                &mut all,
-                                &mut heap,
-                                DistTid {
-                                    dist: dist as f64,
-                                    tid: cand.tid,
-                                    exact: true,
-                                },
-                            );
+                        );
+                        for cand in reranked {
+                            push(&mut all, &mut heap, cand);
                         }
                     }
                 } else {
@@ -456,26 +491,15 @@ unsafe fn compute_results(scan: pg_sys::IndexScanDesc, state: &mut AgentVecScanS
                             }
                         },
                     );
-                    super::insert::prefetch_heap_tids(&index_rel, est_heap.iter().map(|c| c.tid));
-                    for cand in est_heap {
-                        let mut tid_data = pg_sys::ItemPointerData::default();
-                        cand.tid.to_item_pointer_data(&mut tid_data);
-                        if let Some(vector) = super::insert::fetch_heap_vector(
-                            &index_rel,
-                            tid_data,
-                            dim,
+                    if let Some(reader) = reader.as_ref() {
+                        let reranked = rerank_candidates(
+                            reader,
+                            est_heap,
+                            &state.query,
                             meta.get_distance_type(),
-                        ) {
-                            let dist = distance_fn(&state.query, &vector);
-                            push(
-                                &mut all,
-                                &mut heap,
-                                DistTid {
-                                    dist: dist as f64,
-                                    tid: cand.tid,
-                                    exact: true,
-                                },
-                            );
+                        );
+                        for cand in reranked {
+                            push(&mut all, &mut heap, cand);
                         }
                     }
                 } else {

@@ -103,16 +103,23 @@ pub(super) unsafe fn consolidate_inner(index: &PgRelation) -> i64 {
         rng.gen(),
     );
     let mut num_rows = 0u64;
+    // One reader for both walks: calibrated layouts have to fetch every row's
+    // exact vector from the heap, and a segment is up to `hot_segment_max_rows`
+    // rows, so opening the heap and building a tuple slot per row is pure
+    // overhead (see `HeapVectorReader`).
+    let reader =
+        needs_calibration.then(|| super::insert::HeapVectorReader::new(index, dim, distance_type));
+    let mut exact_vector: Vec<f32> = Vec::with_capacity(dim);
     unsafe {
         crate::access_method::hnswsq::utils::for_each_element(
             index.as_ptr(),
             base,
             &support,
             |tid, vector| {
-                if needs_calibration
-                    && super::insert::fetch_heap_vector(index, tid, dim, distance_type).is_none()
-                {
-                    return true;
+                if let Some(reader) = reader.as_ref() {
+                    if !reader.fetch_into(tid, &mut exact_vector) {
+                        return true;
+                    }
                 }
                 reservoir.push(vector);
                 num_rows += 1;
@@ -171,17 +178,20 @@ pub(super) unsafe fn consolidate_inner(index: &PgRelation) -> i64 {
             base,
             &support,
             |tid, vector| {
-                let vector = if needs_calibration {
-                    match super::insert::fetch_heap_vector(index, tid, dim, distance_type) {
-                        Some(v) => v,
-                        None => return true,
+                // Calibrated layouts clamp the inline bytes, so the decoded
+                // vector cannot be re-encoded: use the exact one.  Otherwise
+                // the decoded slice is used in place — no copy per row.
+                let values: &[f32] = if let Some(reader) = reader.as_ref() {
+                    if !reader.fetch_into(tid, &mut exact_vector) {
+                        return true;
                     }
+                    &exact_vector
                 } else {
-                    vector.to_vec()
+                    vector
                 };
-                let nearest = find_nearest_centroids(&vector, &centroids, distance_type, 1);
+                let nearest = find_nearest_centroids(values, &centroids, distance_type, 1);
                 let list_id = nearest[0];
-                let code = quantizer.quantize_residual(&centroids[list_id], &vector);
+                let code = quantizer.quantize_residual(&centroids[list_id], values);
                 per_list[list_id].push(IvfEntry::new(
                     ItemPointer::with_item_pointer_data(tid),
                     code,
