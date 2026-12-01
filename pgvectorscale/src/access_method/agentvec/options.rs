@@ -78,7 +78,13 @@ const DEFAULT_MAINTENANCE_INTERVAL: i32 = 60_000;
 /// Upper bound on bytes a single maintenance transaction may write (Phase 4).
 const DEFAULT_MAINTENANCE_MAX_BYTES: i32 = 64 * 1024 * 1024;
 
-/// Candidates rescored exactly during the rerank stage (Phase 8).
+/// Candidates exact-reranked per tranche during a scan (phase 8's rerank).
+///
+/// The scan gathers candidates by estimate and reranks them in tranches as the
+/// executor pulls tuples, so a query that stops after its LIMIT pays for about
+/// `LIMIT + rerank_k` exact distances instead of for every candidate the probed
+/// lists hold.  The default matches the usual `LIMIT 100`; `0` means "no
+/// bound" (one exhaustive tranche), which is what a full ordered scan needs.
 const DEFAULT_RERANK_K: i32 = 100;
 
 /// Candidates a single segment scan keeps before the merge.
@@ -316,10 +322,10 @@ impl TSVAgentVecOptions {
         self.maintenance_max_bytes as usize
     }
 
-    /// Candidates rescored exactly during the rerank stage.
+    /// Candidates exact-reranked per tranche; 0 = rerank every candidate.
     pub fn get_rerank_k(&self) -> usize {
-        if self.rerank_k < 1 {
-            panic!("rerank_k must be >= 1");
+        if self.rerank_k < 0 {
+            panic!("rerank_k must be >= 0 (0 = rerank every candidate)");
         }
         self.rerank_k as usize
     }
@@ -457,9 +463,9 @@ pub unsafe fn init() {
     );
     add_int_reloption(
         "rerank_k",
-        "Candidates rescored exactly during the rerank stage (reserved: phase 8)",
+        "Candidates exact-reranked per tranche (0 = rerank every candidate)",
         DEFAULT_RERANK_K,
-        1,
+        0,
         2_000_000_000,
     );
     add_int_reloption(

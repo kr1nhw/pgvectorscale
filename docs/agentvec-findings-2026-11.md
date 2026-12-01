@@ -224,6 +224,81 @@ reproduced on PG 18 at all. Worth its own ticket.
 
 ---
 
+## 5. The scan reranked the whole probed set — now it reranks `rerank_k`
+
+`compute_results` materialized the **entire** result set on the first
+`amgettuple` call, so the amount of work a query did was fixed before the scan
+knew whether it wanted one row or all of them.  With `search_candidates = 0`
+(the default) every candidate of the probed lists was emitted with an `-inf`
+orderby hint, and PostgreSQL 17's `IndexNextWithReorder`
+(`nodeIndexscan.c:230-240`) can only release a queued tuple once the index's
+*next* hint is at least the topmost queued exact value — which `-inf` never is.
+So the whole probed set was heap-fetched, distance-evaluated and queued in
+`es_query_cxt` before the first row left the scan, by the AM *and* again by the
+executor, and `LIMIT` gave no early exit.  Exact evaluations per query were
+`(rows / lists) × ivf_probes`: **3,200 / 33,000 / 41,700** at the E3 cells
+(10k/100k/1M), which is what §16 of the E3 report measures as `l2_distance`
+16–21 % of backend CPU in-cache and as the page-fetch loop at 1M.
+
+The scan is now a cursor over a candidate list gathered in estimate order, and
+it reranks that list in tranches:
+
+* **`rerank_k` (default 100) is the tranche width**, doubling after each refill;
+  `0` means "no bound" (one exhaustive tranche, which a full ordered scan
+  needs to return every live row).  The reloption already existed and was read
+  by no code path.
+* **The estimate pass bounds nothing but the rerank order.**  `FLAT` and
+  `plain` HNSW candidates arrive with exact distances and are never fetched;
+  everything else is reranked on demand, in `(block, offset)` order.
+* **The budget is global, not per segment** — the merge is one list across all
+  activated segments, so `rerank_k` does not multiply with the segment count.
+* **Every emitted tuple carries an exact distance**, so the scan sets
+  `xs_recheckorderby = false` and publishes no hint at all.  That is what makes
+  the executor's machinery disappear: it no longer calls
+  `EvalOrderByExpressions`, no longer queues tuples (`ExecCopySlotHeapTuple`),
+  and no longer heap-fetches or distance-evaluates anything itself — and the
+  scan terminates as soon as `LIMIT` is satisfied.
+* Emission stays non-decreasing, which `xs_recheckorderby = false` requires: a
+  candidate that a later tranche discovers to be closer than something already
+  emitted is dropped and counted (`skipped_out_of_order`), the same tradeoff
+  pgvector's `strict_order` iterative scan makes.  With `rerank_k` at or above
+  the LIMIT it does not fire on an unfiltered query.
+
+`SELECT * FROM agentvec_last_scan_stats()` reports `estimates`, `reranked`,
+`emitted`, `skipped_out_of_order` and `refills` for the last scan on the
+backend, so the bound is measurable from SQL rather than inferred from timing.
+
+### The units bug this exposed
+
+Mixing segment types in one merge surfaced a latent defect: `distance_l2`
+returns the **squared** distance (it skips the square root — fine for a caller
+comparing like-scaled values), while `hnswsq`'s `emit_candidate` returns the
+**square root**, because the ordering operator and the executor's own
+recomputation use that.  FLAT and the IVF rerank were feeding squared values
+into the same stream as HOT's square roots, so on a mixed index the exact
+distance of a WARM row (g²) lost to a HOT row's (g).  Every exact distance now
+passes through one `operator_units` conversion, and the IVF *estimates* are
+converted too, so the tranche orders candidates from different segments against
+each other correctly.
+
+Before, this was invisible: the mixed stream was downgraded to `-inf` and the
+executor's recomputation restored the order — at the cost of the whole rerank
+this section removes.
+
+### Repo verification
+
+`cargo pgrx test pg18 agentvec` → 37 passed, including four new ones:
+growth terminates with `rerank_k = 1`; the stats bound a LIMIT query to one
+tranche of `rerank_k`; a selective filter widens the tranches; and the budget
+stays global across several HOT segments.  The bounded-vs-exhaustive
+equivalence test from the previous round still passes on a HOT index, a
+consolidated WARM one, and the two mixed.
+
+BMS/Neon measurements (§16 protocol, 0.25cu / 1c4g, 10k–1M) are in the
+deployment report; this section covers the mechanism and the repo-side proof.
+
+---
+
 ## Verification of the fix
 
 * `cargo test --features pg18 --lib quantization::` — 24 tests, including the

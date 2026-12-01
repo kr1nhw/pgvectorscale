@@ -1439,9 +1439,17 @@ migration_batch_rows
 maintenance_interval
 maintenance_max_bytes
 
-rerank_k
-search_candidates
+rerank_k              -- candidates exact-reranked per scan tranche (0 = all)
+search_candidates     -- candidates kept per segment before the merge (0 = all)
 ```
+
+`rerank_k` bounds the *rerank*, not the emission: the scan gathers candidates in
+estimate order and exact-reranks them in tranches as the executor pulls tuples,
+so a query pays for about `LIMIT + rerank_k` exact distances instead of for the
+whole probed set.  Because every emitted tuple is exact, the scan publishes no
+orderby hint (`xs_recheckorderby = false`) and the executor neither reorders nor
+re-evaluates distances.  `search_candidates` still caps one segment's
+contribution to the merge.
 
 Future:
 
