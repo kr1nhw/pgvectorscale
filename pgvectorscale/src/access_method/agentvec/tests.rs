@@ -1472,8 +1472,15 @@ mod tests {
     }
 
     /// The same invariant on ordinary (distinct) data, so the C-13 guard cannot
-    /// regress normal behaviour: `probes == lists` stays exhaustive, and every
-    /// probe count returns `LIMIT` rows when there are enough candidates.
+    /// regress normal behaviour: `probes == lists` stays exhaustive, and no
+    /// probe count ever returns zero rows.
+    ///
+    /// An IVF scan only sees the lists it probes, so with `probes < lists` a
+    /// result smaller than `LIMIT` is the expected answer (~12 rows per list
+    /// here, i.e. 240 rows over 20 lists), exactly as pgvector's `ivfflat`
+    /// behaves; the number also moves between runs because k-means seeds from
+    /// entropy.  What must never happen is the C-13 outcome — a valid plan
+    /// returning *no* rows because the probe set was entirely empty lists.
     #[pg_test]
     fn test_agentvec_every_probe_count_returns_limit_rows() -> spi::Result<()> {
         let (rows, _queries) = gen_clustered(4, 60, 16, 0.6, 909090);
@@ -1503,10 +1510,16 @@ mod tests {
                      ) s"
                 );
                 let got = Spi::get_one::<i64>(&sql)?.expect("count");
-                assert_eq!(
-                    got, 25,
-                    "lists={lists} probes={probes}: expected 25 rows, got {got}"
+                assert!(
+                    got > 0,
+                    "lists={lists} probes={probes}: a probe set must never be empty, got 0 rows"
                 );
+                if probes == lists {
+                    assert_eq!(
+                        got, 25,
+                        "lists={lists} probes={probes}: probing every list must fill LIMIT"
+                    );
+                }
             }
         }
         Ok(())
