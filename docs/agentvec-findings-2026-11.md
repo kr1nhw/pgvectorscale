@@ -363,25 +363,23 @@ latency stops scaling with the probe count (10.3 → 17.3 ms across a 31× growt
 in candidates): what grows is the 1-bit estimate pass, not the 4 KiB-per-candidate
 rerank. At 400k/probes 32 that is 211× less exact work than reranking the pool.
 
-The 10M arm is blocked on the lab, not on this code. A bulk build at 1.78M rows
-kills the compute (322 s / 139 s / 42 s / 356 s across attempts; 400k builds
-fine in 163 s), and it is **not an OOM**: a 1 s cgroup sampler shows the build's
-RSS flat at 109-190 MiB, `memory.failcnt = 0`, `oom_kill = 0`, and usage peaking
-at 11.2 GB of the 16 GiB limit — the failure is
-`server closed the connection unexpectedly`. The deployed baseline image `c14`
-reproduces it identically, so it is pre-existing rather than a regression from
-the scan or memory work, and idle pods are stable (>5 min) while every build is
-followed by a pod recreate. The correlate is the cgroup page cache growing
-~50 MB/s to 7.5-11.4 GB against an LFC of `memory/2` = 8 GiB. **The same build on vanilla PostgreSQL 18.4 does not crash**: it holds its
-designed 1.16 GiB and runs for 19+ minutes (cancelled by hand), while the Neon
-compute dies in 42-356 s with a *smaller* resident set (~110-190 MiB), right
-after the k-means notice — i.e. at the start of pass 2, the second
-`IndexBuildHeapScan` plus the index write path over a multi-GB relation. So this
-is Neon's build path, not vanilla PG and not this code; it matches the symptom
-class already recorded for the patched `IndexBuildHeapScanSample` helper, which
-"crashes the first agentvec build inside a Neon compute". Naming the exact fault
-needs a scratch pod so the container log survives the crash.
-`E3 §17.8-§17.11` has the tables and the measurements.
+The 10M arm is blocked on the lab, not on this code, and the blocker turned out
+to be an experiment daemon rather than anything in the build:
+`/data/e4/e4-reaper.sh` (running for 1d 10h on the box) deletes **every pod in
+`lakeon-compute` older than 120 s** every 45 s. Every build longer than two
+minutes was killed mid-statement — which surfaces to the client as
+`server closed the connection unexpectedly`, leaves no core dump (SIGKILL), and
+shows `failcnt = 0` / `oom_kill = 0` with flat RSS, so it reads exactly like an
+OOM that is not one.
+
+With the reaper's own escape hatch (`touch /data/e4/busy/<id>`) the same build on
+the same 8cu compute completes: **1,780,000 rows × 768-d, `ivf_lists = 1334` →
+`CREATE INDEX` in 842 s, 289 MB index.** So the >1M case works, and the earlier
+readings — "OOM" (it was not), "Neon's build path" (it was not; vanilla PG also
+never showed it because vanilla has no reaper) — are withdrawn. For future runs
+on this box, mark the pod busy or stop the reaper before any build expected to
+run longer than two minutes, or the measurement is silently truncated.
+`E3 §17.8-§17.12` has the tables and the root cause.
 
 ---
 
