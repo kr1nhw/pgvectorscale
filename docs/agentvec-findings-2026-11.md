@@ -309,8 +309,33 @@ p50 on the archived baseline (`c14`) → this build (`c16`): **1,501 → 285 ms*
 (100k, 8 probes, 1 client), **7,203 → 425 ms** (100k, 8 probes, 8 clients),
 **6,600 → 669 ms** (100k, 32 probes), **295 → 7.9 ms** (10k, 100 probes) and
 **2,399 → 204 ms** (10k, 100 probes, 8 clients).  At `probes = 1` the gain is
-small (1.0–1.3×) because a single list was never the bottleneck.  The 1M arm and
-the `perf` replay are the open follow-ups; `E3 §17` has the full table.
+small (1.0–1.3×) because a single list was never the bottleneck.
+
+**Those speedups are not recall-neutral, and the default must change.**  The
+tranche is a *prefix of the estimate-ordered list*, so with `LIMIT 100` and
+`rerank_k = 100` the scan reranks the estimate's top 100 candidates and nothing
+else: the answer is the exact top 100 **of those 100 candidates**, not of the
+pool.  The window therefore bounds the candidate *set*, not just the work.
+Measured recall@100, same cells, same query sets (E3 §17.6):
+
+| cell | lists | probes | pool | `c14` (rerank all) | `c16` (`rerank_k = 100`) |
+|---|---|---|---|---|---|
+| 10k | 100 | 1 | ~100 | 0.0260 | **0.0265** |
+| 10k | 100 | 8 | ~790 | 0.1575 | **0.1275** |
+| 10k | 100 | 100 | ~10,000 | **1.0000** | **0.3795** |
+| 100k | 316 | 8 | ~2,715 | 0.0610 | **0.0460** |
+| 100k | 316 | 32 | ~10,611 | 0.1770 | **0.1130** |
+
+Recall survives exactly while the gathered pool fits inside the window (10k,
+`probes = 1`) and degrades as the pool outgrows it.  So `rerank_k` is a recall
+knob, `rerank_k = 100` is unsafe as a default, and the latency win this section
+reports is only free where the pool already ≈ the window.  The default should be
+`0` (exhaustive) until a reliable in-index rerank code exists — f16/SQ8 stored
+beside the 1-bit code, so that a `LIMIT + δ` window really contains the true
+neighbours, as Lance and Qdrant do.
+
+The 1M arm and the `perf` replay remain the open follow-ups; `E3 §17` has the
+full tables.
 
 ---
 
