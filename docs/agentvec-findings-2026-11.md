@@ -334,6 +334,17 @@ reports is only free where the pool already ≈ the window.  The default should 
 beside the 1-bit code, so that a `LIMIT + δ` window really contains the true
 neighbours, as Lance and Qdrant do.
 
+**Resolved by replacing the knob with the bound.** `rerank_k` is removed: every
+candidate already carries a lower bound (`est − margin_factor·‖q‖` for RaBitQ,
+the per-element error bound for quantized HNSW, the exact distance for FLAT and
+`plain`), so the scan orders by that bound and emits a tuple only when nothing
+un-reranked can beat it, reranking another batch otherwise. The width is then
+whatever the bound requires to certify the rows the executor pulls — no
+parameter, no dropped candidates, no recall cliff, and a scan without `LIMIT`
+still resolves everything. With 1-bit codes the bound is loose, so on
+uniform-random data it certifies late; a tighter bound needs an f16/SQ8 rerank
+code stored beside the 1-bit code, which is the follow-up this sets up.
+
 The 1M arm and the `perf` replay remain the open follow-ups; `E3 §17` has the
 full tables.
 
