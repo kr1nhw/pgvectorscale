@@ -294,6 +294,26 @@ stays global across several HOT segments.  The bounded-vs-exhaustive
 equivalence test from the previous round still passes on a HOT index, a
 consolidated WARM one, and the two mixed.
 
+### `perf` re-run: the rerank left the profile (E3 §16.4)
+
+Same protocol as the deployment report's §16 (`perf record -F 499 -g` + `perf stat`
+on the backend PID while a single-connection query loop ran), on the bound-driven
+scan:
+
+| config | before (rerank all) | now (bound-pruned) |
+|---|---|---|
+| 10k / 0.25c1g / probes 32 | IPS 1.65, LLC-miss 92.9 %, `l2_distance` **21.4 %** | IPS 1.62, LLC-miss **56.7 %**, `RabitqFastScan::new` 13.8 %, `l2_distance` **3.1 %** |
+| 100k / 0.25c1g / probes 32 | IPS 1.39, LLC-miss 89.6 %, `l2_distance` **16.1 %** | IPS 1.46, LLC-miss **64.2 %**, `memmove` 10 %, **sort 12.7 %**, `l2_distance` **1.9 %** |
+| 100k / 1c4g / probes 32 | IPS 0.71, LLC-miss 18 %, `l2_distance` 17.7 % | IPS **1.66**, LLC-miss 53 % |
+
+`l2_distance` and `heap_hot_search_buffer` (the executor's per-candidate fetch)
+leave the top of the profile, and the storage-bound IPC drop at 1c4g disappears.
+The cost moved rather than vanished, and the two new line items are the next
+optimisations: the **bound-sort of the gathered candidates** (`quicksort` +
+`smallsort` = 12.7 % at 100k — a bounded top-k selection would remove most of it)
+and **`RabitqFastScan::new`** (13.8 % at 10k — the per-query distance table, now
+the largest user-space symbol because the estimate pass is what remains).
+
 ### Measured on BMS/Neon (0.25cu, `LIMIT 100`, same databases and indexes)
 
 The two arms differ only in the reloption, so this isolates the bound:
