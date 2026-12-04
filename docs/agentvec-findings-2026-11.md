@@ -363,10 +363,19 @@ latency stops scaling with the probe count (10.3 → 17.3 ms across a 31× growt
 in candidates): what grows is the 1-bit estimate pass, not the 4 KiB-per-candidate
 rerank. At 400k/probes 32 that is 211× less exact work than reranking the pool.
 
-The 10M arm is blocked on the lab, not on this code: a bulk build at 1.78M rows
-kills the compute after ~300 s (reproduced twice; 400k builds fine), and the
-platform terminates long statements even with `suspend_timeout = 0`. `E3 §17.8`
-has the tables and §17.9 the blockers.
+The 10M arm is blocked on the lab, not on this code. A bulk build at 1.78M rows
+kills the compute (322 s / 139 s / 42 s / 356 s across attempts; 400k builds
+fine in 163 s), and it is **not an OOM**: a 1 s cgroup sampler shows the build's
+RSS flat at 109-190 MiB, `memory.failcnt = 0`, `oom_kill = 0`, and usage peaking
+at 11.2 GB of the 16 GiB limit — the failure is
+`server closed the connection unexpectedly`. The deployed baseline image `c14`
+reproduces it identically, so it is pre-existing rather than a regression from
+the scan or memory work, and idle pods are stable (>5 min) while every build is
+followed by a pod recreate. The correlate is the cgroup page cache growing
+~50 MB/s to 7.5-11.4 GB against an LFC of `memory/2` = 8 GiB. Getting the actual
+PANIC needs a scratch pod, because the lifecycle-managed pod loses its
+predecessor's log. `E3 §17.8-§17.10` has the tables, the blockers and the
+measurements.
 
 ---
 
