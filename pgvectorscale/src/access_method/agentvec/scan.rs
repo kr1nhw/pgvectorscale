@@ -72,19 +72,37 @@ impl Ord for DistTid {
 
 /// What the estimate pass gathered, in estimate order, plus the tranche cursor.
 ///
-/// The scan reranks this list in tranches rather than all at once, because the
-/// executor pulls tuples: a query whose LIMIT is satisfied never pays for the
-/// candidates beyond the tranche that satisfied it.
+/// How many candidates the scan reranks before re-checking the certificate.
+///
+/// Purely an I/O batch size: reranking a handful at a time keeps the physical
+/// (block, offset) ordering that turns the scattered heap fetches into one
+/// ascending sweep. It is *not* a recall knob — how many candidates are
+/// reranked is decided by the bound (see [`ScanCursor`]).
+const RERANK_BATCH: usize = 32;
+
+/// The candidates of one scan, ordered by their **lower bound**, plus the
+/// rerank cursor.
+///
+/// Every candidate arrives with a lower bound on its exact distance:
+///
+/// * RaBitQ (this AM's WARM segments) computes `est - margin_factor * ||q||`,
+///   the paper's error bound, which is what `ivf::scan` hands out;
+/// * a quantized HNSW layout emits its per-element error bound;
+/// * `FLAT` and `plain` HNSW carry the exact distance, which is trivially a
+///   bound.
+///
+/// That bound is what makes the rerank width a *decision* rather than a
+/// setting. A candidate whose lower bound already exceeds the next candidate's
+/// proven distance cannot enter the answer, so the scan reranks in lower-bound
+/// order and emits a tuple only once nothing un-reranked can beat it — the
+/// classical bound-based early termination, applied per tuple as the executor
+/// pulls. A query that stops after its LIMIT therefore reranks exactly the
+/// candidates the bound requires to certify those rows, and no more.
 struct ScanCursor {
-    /// Candidates in ascending estimate order (ties by tid).
-    estimates: Vec<DistTid>,
+    /// Candidates in ascending lower-bound order (ties by tid).
+    candidates: Vec<DistTid>,
     /// Index of the next candidate to rerank.
     next: usize,
-    /// Candidates reranked per tranche; 0 = the rest of the list in one
-    /// exhaustive tranche (see `rerank_k`).
-    rerank_k: usize,
-    /// Width of the next tranche, doubled after each refill.
-    width: usize,
 }
 
 /// Counters for the most recent scan on this backend, exposed through
@@ -97,19 +115,15 @@ pub struct ScanStats {
     pub reranked: usize,
     /// Tuples handed to the executor.
     pub emitted: usize,
-    /// Candidates dropped because a later tranche placed them before something
-    /// already emitted (see `refill_tranche`).
-    pub skipped_out_of_order: usize,
-    /// Tranches reranked.
-    pub refills: usize,
+    /// Rerank batches.
+    pub batches: usize,
 }
 
 static mut LAST_SCAN_STATS: ScanStats = ScanStats {
     estimates: 0,
     reranked: 0,
     emitted: 0,
-    skipped_out_of_order: 0,
-    refills: 0,
+    batches: 0,
 };
 
 /// Statistics of the last completed scan on this backend.
@@ -126,13 +140,9 @@ pub struct AgentVecScanState {
     has_keys: bool,
     /// The gathered candidates; built on the first `amgettuple`.
     cursor: Option<ScanCursor>,
-    /// Exact candidates of the current tranche, ascending.
-    tranche: Vec<DistTid>,
-    /// Position in `tranche`.
-    tranche_pos: usize,
-    /// Highest distance already emitted — the floor a later tranche must
-    /// respect to keep the emitted stream non-decreasing.
-    last_emitted: f64,
+    /// Reranked candidates whose exact distance is already proven to be part of
+    /// the answer, ascending: the emission buffer.
+    pending: Vec<DistTid>,
     stats: ScanStats,
     dim: usize,
     distance_type: DistanceType,
@@ -146,9 +156,7 @@ impl AgentVecScanState {
             query: Vec::new(),
             has_keys: false,
             cursor: None,
-            tranche: Vec::new(),
-            tranche_pos: 0,
-            last_emitted: f64::NEG_INFINITY,
+            pending: Vec::new(),
             stats: ScanStats::default(),
             dim: 0,
             distance_type: DistanceType::L2,
@@ -158,12 +166,10 @@ impl AgentVecScanState {
 
     fn reset(&mut self) {
         self.cursor = None;
-        self.tranche.clear();
-        self.tranche_pos = 0;
-        self.last_emitted = f64::NEG_INFINITY;
+        self.pending.clear();
         self.stats = ScanStats::default();
         // Only malloc-backed buffers live here; everything palloc'd for the
-        // rerank is created per tranche (see `refill_tranche`).
+        // rerank is created per batch (see `rerank_batch`).
     }
 }
 
@@ -459,60 +465,43 @@ unsafe fn begin_scan(scan: pg_sys::IndexScanDesc, state: &mut AgentVecScanState)
         estimates.append(&mut segment_candidates);
     }
 
-    // Estimate order *is* the rerank order: the closest estimates are checked
-    // first and every tranche is a prefix of this list.  One global list, not
-    // one per segment, so the rerank budget does not multiply with the number
-    // of activated segments.
+    // Lower-bound order *is* the rerank order: the candidates that could still
+    // be in the answer come first, and one global list (not one per segment)
+    // keeps the certificate valid across segments.
     estimates.sort_unstable_by(|a, b| a.dist.total_cmp(&b.dist).then_with(|| a.tid.cmp(&b.tid)));
 
-    let rerank_k = options.get_rerank_k();
     state.stats = ScanStats {
         estimates: estimates.len(),
         ..ScanStats::default()
     };
     state.cursor = Some(ScanCursor {
-        estimates,
+        candidates: estimates,
         next: 0,
-        rerank_k,
-        width: rerank_k,
     });
 }
 
-/// Rerank the next tranche of candidates and make it the emission buffer.
+/// Rerank the next [`RERANK_BATCH`] candidates into the emission buffer.
 ///
-/// The tranche is a prefix of the estimate-ordered list — `rerank_k` candidates
-/// wide, doubling after each refill — so a query that stops after its LIMIT
-/// pays for about `LIMIT + rerank_k` exact evaluations instead of for the whole
-/// probed set.  Candidates are read in `(block, offset)` order, which turns the
-/// scattered heap fetches into one ascending sweep.
+/// Candidates that already carry an exact distance (`FLAT`, `plain` HNSW) skip
+/// the heap entirely; the rest are fetched in physical order, which is why the
+/// batch exists at all — it turns the scattered fetches into one ascending
+/// sweep without weakening the certificate, since the bound check is per
+/// candidate and happens after every batch.
 ///
 /// Returns false when the candidate list is exhausted.
-unsafe fn refill_tranche(scan: pg_sys::IndexScanDesc, state: &mut AgentVecScanState) -> bool {
+unsafe fn rerank_batch(scan: pg_sys::IndexScanDesc, state: &mut AgentVecScanState) -> bool {
     let Some(cursor) = state.cursor.as_mut() else {
         return false;
     };
-    let total = cursor.estimates.len();
-    if cursor.next >= total {
+    let len = cursor.candidates.len();
+    if cursor.next >= len {
         return false;
     }
-    // `rerank_k == 0` means "no bound": the whole remaining list becomes one
-    // exhaustive tranche, which is what makes a full ordered scan return every
-    // live row.
-    let end = if cursor.rerank_k == 0 {
-        total
-    } else {
-        cursor.next.saturating_add(cursor.width.max(1)).min(total)
-    };
-    let mut batch: Vec<DistTid> = cursor.estimates[cursor.next..end].to_vec();
+    let end = (cursor.next + RERANK_BATCH).min(len);
+    let mut batch: Vec<DistTid> = cursor.candidates[cursor.next..end].to_vec();
     cursor.next = end;
-    if cursor.rerank_k > 0 {
-        cursor.width = cursor.width.saturating_mul(2);
-    }
-    state.stats.refills += 1;
+    state.stats.batches += 1;
 
-    // Candidates whose segment already stores the exact distance (FLAT,
-    // HNSW-plain) skip the heap entirely; the rest are fetched in physical
-    // order so the reads ascend instead of scattering.
     let mut fetched: Vec<DistTid> = batch.iter().copied().filter(|c| !c.exact).collect();
     batch.retain(|c| c.exact);
 
@@ -520,9 +509,8 @@ unsafe fn refill_tranche(scan: pg_sys::IndexScanDesc, state: &mut AgentVecScanSt
         // The reader owns a palloc'd tuple slot, and `amgettuple` runs in the
         // executor's per-tuple context, which is reset between tuples: a reader
         // that outlived this call would be reading freed memory by the second
-        // tuple.  Building it per tranche costs one `table_open` per tranche —
-        // which is exactly why the tranche is worth having, since the old code
-        // paid one per *candidate*.
+        // tuple.  One `table_open` per batch is what that costs — not one per
+        // candidate, as before.
         let index_rel = PgRelation::from_pg((*scan).indexRelation);
         let reader =
             super::insert::HeapVectorReader::new(&index_rel, state.dim, state.distance_type);
@@ -546,22 +534,22 @@ unsafe fn refill_tranche(scan: pg_sys::IndexScanDesc, state: &mut AgentVecScanSt
         }
     }
 
-    batch.sort_unstable_by(|a, b| a.dist.total_cmp(&b.dist).then_with(|| a.tid.cmp(&b.tid)));
-    // Emission must stay non-decreasing for the whole scan (`xs_recheckorderby`
-    // is false), so a candidate that a later tranche discovers to be closer
-    // than something already emitted can no longer be placed: drop it and count
-    // it.  With `rerank_k` at or above the LIMIT this cannot fire on an
-    // unfiltered query; it is the tradeoff pgvector's `strict_order` iterative
-    // scan makes, and `skipped_out_of_order` makes it visible instead of
-    // silent.
-    let floor = state.last_emitted;
-    let before = batch.len();
-    batch.retain(|c| c.dist >= floor);
-    state.stats.skipped_out_of_order += before - batch.len();
-
-    state.tranche = batch;
-    state.tranche_pos = 0;
+    state.pending.extend(batch);
+    state
+        .pending
+        .sort_unstable_by(|a, b| a.dist.total_cmp(&b.dist).then_with(|| a.tid.cmp(&b.tid)));
     true
+}
+
+/// Distance below which no un-reranked candidate can be, or infinity when the
+/// candidate list is exhausted (every candidate is then known exactly).
+fn frontier(cursor: &ScanCursor) -> f64 {
+    match cursor.candidates.get(cursor.next) {
+        // The list is lower-bound ordered, so the next candidate carries the
+        // smallest bound among the unreanked ones.
+        Some(next) => next.dist,
+        None => f64::INFINITY,
+    }
 }
 
 /// Return the next tuple of the scan.
@@ -581,37 +569,59 @@ pub unsafe extern "C-unwind" fn amgettuple(
         begin_scan(scan, state);
     }
 
-    // Pull tranches until one yields a tuple: a tranche can come back empty
-    // when every row it reranked has been deleted or falls below the ordering
-    // floor, and the executor then wants the next one.
-    while state.tranche_pos >= state.tranche.len() {
-        if !refill_tranche(scan, state) {
+    // Emit the smallest reranked candidate as soon as nothing un-reranked can
+    // beat it: every candidate still in lower-bound order has a true distance
+    // of at least `frontier`, so a pending distance below it is final.  Until
+    // that holds, rerank another batch — and when the candidate list runs out
+    // the frontier is infinite, so the remaining exact values flush in order.
+    loop {
+        let frontier = match state.cursor.as_ref() {
+            Some(cursor) => frontier(cursor),
+            None => f64::INFINITY,
+        };
+        if let Some(head) = state.pending.first().copied() {
+            if head.dist <= frontier {
+                state.pending.remove(0);
+                state.stats.emitted += 1;
+                LAST_SCAN_STATS = state.stats;
+                return emit(scan, state, head);
+            }
+        } else if state
+            .cursor
+            .as_ref()
+            .map(|c| c.next >= c.candidates.len())
+            .unwrap_or(true)
+            && state.pending.is_empty()
+        {
             LAST_SCAN_STATS = state.stats;
             return false;
         }
+        if !rerank_batch(scan, state) {
+            // Candidates exhausted: `frontier` is infinite now, so the next
+            // iteration flushes what is pending, or reports the end.
+            if state.pending.is_empty() {
+                LAST_SCAN_STATS = state.stats;
+                return false;
+            }
+        }
     }
+}
 
-    let cand = state.tranche[state.tranche_pos];
-    state.tranche_pos += 1;
-    state.last_emitted = cand.dist;
-    state.stats.emitted += 1;
-
+/// Publish one certified tuple to the executor.
+unsafe fn emit(scan: pg_sys::IndexScanDesc, state: &AgentVecScanState, cand: DistTid) -> bool {
     let mut tid_data = pg_sys::ItemPointerData::default();
     cand.tid.to_item_pointer_data(&mut tid_data);
     (*scan).xs_heaptid = tid_data;
     // This AM evaluates no index quals of its own: anything the planner passed
     // as a scan key must be rechecked against the heap tuple.
     (*scan).xs_recheck = state.has_keys;
-    // Every emitted candidate carries an exact distance, computed from the heap
-    // vector during the rerank, and the stream is non-decreasing.  Publishing no
-    // hint is what lets the executor skip `EvalOrderByExpressions`, its
-    // reorder queue and its own heap fetch — so LIMIT terminates the scan
-    // instead of materialising the probed set first.
+    // The distance is exact and the stream is non-decreasing, and the bound is
+    // what proves it, so no orderby hint is published: the executor skips
+    // `EvalOrderByExpressions`, its reorder queue and its own heap fetch, and
+    // LIMIT terminates the scan.
     (*scan).xs_recheckorderby = false;
     (*scan).xs_orderbyvals = std::ptr::null_mut();
     (*scan).xs_orderbynulls = std::ptr::null_mut();
-
-    LAST_SCAN_STATS = state.stats;
     true
 }
 

@@ -78,15 +78,6 @@ const DEFAULT_MAINTENANCE_INTERVAL: i32 = 60_000;
 /// Upper bound on bytes a single maintenance transaction may write (Phase 4).
 const DEFAULT_MAINTENANCE_MAX_BYTES: i32 = 64 * 1024 * 1024;
 
-/// Candidates exact-reranked per tranche during a scan (phase 8's rerank).
-///
-/// The scan gathers candidates by estimate and reranks them in tranches as the
-/// executor pulls tuples, so a query that stops after its LIMIT pays for about
-/// `LIMIT + rerank_k` exact distances instead of for every candidate the probed
-/// lists hold.  The default matches the usual `LIMIT 100`; `0` means "no
-/// bound" (one exhaustive tranche), which is what a full ordered scan needs.
-const DEFAULT_RERANK_K: i32 = 100;
-
 /// Candidates a single segment scan keeps before the merge.
 ///
 /// `0` means "unbounded": the exact `FLAT` executor returns every live entry
@@ -147,7 +138,6 @@ pub struct TSVAgentVecOptions {
     pub migration_batch_rows: i32,
     pub maintenance_interval: i32,
     pub maintenance_max_bytes: i32,
-    pub rerank_k: i32,
     pub search_candidates: i32,
 }
 
@@ -173,7 +163,6 @@ impl TSVAgentVecOptions {
             ops.migration_batch_rows = DEFAULT_MIGRATION_BATCH_ROWS;
             ops.maintenance_interval = DEFAULT_MAINTENANCE_INTERVAL;
             ops.maintenance_max_bytes = DEFAULT_MAINTENANCE_MAX_BYTES;
-            ops.rerank_k = DEFAULT_RERANK_K;
             ops.search_candidates = DEFAULT_SEARCH_CANDIDATES;
             unsafe {
                 pgrx::set_varsize_4b(
@@ -322,14 +311,6 @@ impl TSVAgentVecOptions {
         self.maintenance_max_bytes as usize
     }
 
-    /// Candidates exact-reranked per tranche; 0 = rerank every candidate.
-    pub fn get_rerank_k(&self) -> usize {
-        if self.rerank_k < 0 {
-            panic!("rerank_k must be >= 0 (0 = rerank every candidate)");
-        }
-        self.rerank_k as usize
-    }
-
     /// Per-segment candidate bound; `None` means exhaustive.
     pub fn get_search_candidates(&self) -> Option<usize> {
         if self.search_candidates < 0 {
@@ -462,13 +443,6 @@ pub unsafe fn init() {
         2_000_000_000,
     );
     add_int_reloption(
-        "rerank_k",
-        "Candidates exact-reranked per tranche (0 = rerank every candidate)",
-        DEFAULT_RERANK_K,
-        0,
-        2_000_000_000,
-    );
-    add_int_reloption(
         "search_candidates",
         "Candidates kept per segment scan (0 = exhaustive/exact)",
         DEFAULT_SEARCH_CANDIDATES,
@@ -542,7 +516,7 @@ pub unsafe extern "C-unwind" fn amoptions(
         }
     }
 
-    let tab: [pg_sys::relopt_parse_elt; 17] = [
+    let tab: [pg_sys::relopt_parse_elt; 16] = [
         make_relopt_parse_elt(
             "hot_storage_layout",
             pg_sys::relopt_type::RELOPT_TYPE_STRING,
@@ -619,11 +593,6 @@ pub unsafe extern "C-unwind" fn amoptions(
             offset_of!(TSVAgentVecOptions, maintenance_max_bytes) as i32,
         ),
         make_relopt_parse_elt(
-            "rerank_k",
-            pg_sys::relopt_type::RELOPT_TYPE_INT,
-            offset_of!(TSVAgentVecOptions, rerank_k) as i32,
-        ),
-        make_relopt_parse_elt(
             "search_candidates",
             pg_sys::relopt_type::RELOPT_TYPE_INT,
             offset_of!(TSVAgentVecOptions, search_candidates) as i32,
@@ -666,7 +635,6 @@ mod tests {
         assert_eq!(options.get_hot_segment_max_rows(), 50_000);
         assert_eq!(options.get_rabitq_bits(), 1);
         assert_eq!(options.get_search_candidates(), None);
-        assert_eq!(options.get_rerank_k(), 100);
         Ok(())
     }
 

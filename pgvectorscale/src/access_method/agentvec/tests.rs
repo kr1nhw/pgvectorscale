@@ -70,6 +70,38 @@ mod tests {
         .unwrap()
     }
 
+    /// [`search_ids`] with the index disabled — the brute-force reference the
+    /// scan's certified output must match. Restores index usage afterwards.
+    fn search_ids_seq(table: &str, column: &str, op: &str, query: &str, limit: usize) -> Vec<i32> {
+        Spi::run(
+            "SET enable_indexscan = off; SET enable_bitmapscan = off; SET enable_seqscan = on",
+        )
+        .unwrap();
+        let ids = search_ids(table, column, op, query, limit);
+        Spi::run("SET enable_indexscan = on; SET enable_bitmapscan = on; SET enable_seqscan = off")
+            .unwrap();
+        ids
+    }
+
+    /// The filtered brute-force reference.
+    fn search_ids_where_seq(
+        table: &str,
+        column: &str,
+        op: &str,
+        query: &str,
+        limit: usize,
+        predicate: &str,
+    ) -> Vec<i32> {
+        Spi::run(
+            "SET enable_indexscan = off; SET enable_bitmapscan = off; SET enable_seqscan = on",
+        )
+        .unwrap();
+        let ids = search_ids_where(table, column, op, query, limit, predicate);
+        Spi::run("SET enable_indexscan = on; SET enable_bitmapscan = on; SET enable_seqscan = off")
+            .unwrap();
+        ids
+    }
+
     /// Force index usage for the rest of the test transaction.
     fn force_index_scan() {
         Spi::run("SET enable_seqscan = off").unwrap();
@@ -1596,52 +1628,48 @@ mod tests {
         }
         Ok(())
     }
-    /// The rerank is bounded by `rerank_k` and widens on demand: a tiny tranche
-    /// must still terminate with LIMIT rows and no duplicates.
-    ///
-    /// `rerank_k = 1` makes every tranche policy visible (1, 2, 4, 8, …), so this
-    /// pins the refill loop: without it the scan would emit one row and stop.
+    /// The emitted prefix must be the *exact* nearest rows, and the bound is what
+    /// proves it: whatever the scan reranks, what it publishes has to agree with a
+    /// brute-force ordered scan.
     #[pg_test]
-    fn test_agentvec_rerank_growth_terminates_with_a_tiny_tranche() -> spi::Result<()> {
+    fn test_agentvec_certified_prefix_matches_brute_force() -> spi::Result<()> {
         Spi::run(
-            "CREATE TABLE t_av_grow(id int, v vector(8));
-             CREATE INDEX idx_av_grow ON t_av_grow USING agentvec (v vector_l2_ops)
-                WITH (hot_segment_max_rows = 100, rerank_k = 1);
-             INSERT INTO t_av_grow
-                SELECT g, ('[' || g || ',0,0,0,0,0,0,0]')::vector FROM generate_series(1, 12) AS g;",
+            "CREATE TABLE t_av_cert(id int, v vector(8));
+             INSERT INTO t_av_cert
+                SELECT g, ('[' || (g % 23) || ',' || (g % 7) || ',0,0,0,0,0,0]')::vector
+                FROM generate_series(1, 60) AS g;
+             CREATE INDEX idx_av_cert ON t_av_cert USING agentvec (v vector_l2_ops)
+                WITH (ivf_lists = 4, ivf_probes = 4);",
         )?;
+        let want = search_ids_seq("t_av_cert", "v", "<->", "[0,0,0,0,0,0,0,0]", 12);
         force_index_scan();
-
-        let ids = search_ids("t_av_grow", "v", "<->", "[0,0,0,0,0,0,0,0]", 5);
-        assert_eq!(ids.len(), 5, "a bounded scan must still fill LIMIT");
-        let unique: std::collections::HashSet<_> = ids.iter().copied().collect();
-        assert_eq!(unique.len(), ids.len(), "no tuple may be emitted twice");
-        assert_eq!(ids, vec![1, 2, 3, 4, 5], "growth keeps the exact order");
+        let got = search_ids("t_av_cert", "v", "<->", "[0,0,0,0,0,0,0,0]", 12);
+        assert_eq!(
+            got, want,
+            "the certified prefix must be the exact nearest rows"
+        );
         Ok(())
     }
 
-    /// The scan reports how much work it did, which is what makes `rerank_k`
-    /// measurable from SQL: a LIMIT query reranks about `LIMIT + rerank_k`
-    /// candidates, not the whole probed set.
+    /// The counters show the bound doing its job: a LIMIT query resolves far fewer
+    /// candidates than it gathered, and never more.
     #[pg_test]
-    fn test_agentvec_rerank_stats_bound_the_work() -> spi::Result<()> {
+    fn test_agentvec_stats_report_the_resolved_set() -> spi::Result<()> {
         Spi::run(
             "CREATE TABLE t_av_stats(id int, v vector(8));
-             CREATE INDEX idx_av_stats ON t_av_stats USING agentvec (v vector_l2_ops)
-                WITH (hot_segment_max_rows = 100, rerank_k = 4);
              INSERT INTO t_av_stats
-                SELECT g, ('[' || g || ',0,0,0,0,0,0,0]')::vector FROM generate_series(1, 40) AS g;",
+                SELECT g, ('[' || g || ',0,0,0,0,0,0,0]')::vector FROM generate_series(1, 64) AS g;
+             CREATE INDEX idx_av_stats ON t_av_stats USING agentvec (v vector_l2_ops)
+                WITH (ivf_lists = 4, ivf_probes = 4);",
         )?;
         force_index_scan();
-
         let ids = search_ids("t_av_stats", "v", "<->", "[0,0,0,0,0,0,0,0]", 3);
         assert_eq!(ids, vec![1, 2, 3]);
 
-        let (estimates, reranked, emitted, skipped, refills) = Spi::connect(|client| {
+        let (estimates, reranked, emitted, batches) = Spi::connect(|client| {
             let row = client
                 .select(
-                    "SELECT estimates, reranked, emitted, skipped_out_of_order, refills
-                       FROM agentvec_last_scan_stats()",
+                    "SELECT estimates, reranked, emitted, batches FROM agentvec_last_scan_stats()",
                     None,
                     &[],
                 )?
@@ -1650,39 +1678,40 @@ mod tests {
                 row.get::<i64>(1)?.expect("estimates"),
                 row.get::<i64>(2)?.expect("reranked"),
                 row.get::<i64>(3)?.expect("emitted"),
-                row.get::<i64>(4)?.expect("skipped"),
-                row.get::<i64>(5)?.expect("refills"),
+                row.get::<i64>(4)?.expect("batches"),
             ))
         })?;
-        assert_eq!(estimates, 40, "every candidate is gathered");
+        assert_eq!(estimates, 64, "every candidate is gathered with its bound");
         assert_eq!(emitted, 3, "LIMIT bounds what is emitted");
         assert!(
-            reranked <= 4,
-            "a LIMIT 3 query with rerank_k = 4 must not rerank the table, got {reranked}"
+            reranked < estimates,
+            "a LIMIT 3 query must not resolve the whole candidate set, reranked {reranked}"
         );
-        assert_eq!(refills, 1, "one tranche satisfies the query");
-        assert_eq!(
-            skipped, 0,
-            "the estimate order agrees with the exact order here"
-        );
+        assert!(batches >= 1, "at least one rerank batch");
         Ok(())
     }
 
     /// A filter makes the executor pull more tuples than the LIMIT, so the scan
-    /// widens its tranches on demand instead of materialising everything up
-    /// front (the pgvector iterative-scan motivation, for free).
+    /// resolves more of the candidate set on demand — still certified, still exact.
     #[pg_test]
-    fn test_agentvec_rerank_widens_under_a_filter() -> spi::Result<()> {
+    fn test_agentvec_bound_follows_a_filter() -> spi::Result<()> {
         Spi::run(
             "CREATE TABLE t_av_filt(id int, v vector(8));
-             CREATE INDEX idx_av_filt ON t_av_filt USING agentvec (v vector_l2_ops)
-                WITH (hot_segment_max_rows = 100, rerank_k = 2);
              INSERT INTO t_av_filt
-                SELECT g, ('[' || g || ',0,0,0,0,0,0,0]')::vector FROM generate_series(1, 40) AS g;",
+                SELECT g, ('[' || g || ',0,0,0,0,0,0,0]')::vector FROM generate_series(1, 60) AS g;
+             CREATE INDEX idx_av_filt ON t_av_filt USING agentvec (v vector_l2_ops)
+                WITH (ivf_lists = 4, ivf_probes = 4);",
         )?;
+        let want = search_ids_where_seq(
+            "t_av_filt",
+            "v",
+            "<->",
+            "[0,0,0,0,0,0,0,0]",
+            5,
+            "id % 2 = 0",
+        );
         force_index_scan();
-
-        let ids = search_ids_where(
+        let got = search_ids_where(
             "t_av_filt",
             "v",
             "<->",
@@ -1691,46 +1720,58 @@ mod tests {
             "id % 2 = 0",
         );
         assert_eq!(
-            ids,
-            vec![2, 4, 6, 8, 10],
-            "the filter is applied by the executor and the scan follows it"
-        );
-        let refills = Spi::get_one::<i64>("SELECT refills FROM agentvec_last_scan_stats()")?
-            .expect("refills");
-        assert!(
-            refills > 1,
-            "a selective filter must force more than one tranche, got {refills}"
+            got, want,
+            "the filter is applied by the executor; the scan follows it"
         );
         Ok(())
     }
 
-    /// The rerank budget is global, not per segment: two HOT segments must not
-    /// double it.
+    /// The certificate is global: several segments must not each resolve their own
+    /// slice and interleave them.
     #[pg_test]
-    fn test_agentvec_rerank_budget_is_global_across_segments() -> spi::Result<()> {
+    fn test_agentvec_certificate_is_global_across_segments() -> spi::Result<()> {
         Spi::run(
+            // Index first, rows after: the inserts then go through `aminsert` and
+            // seal at 5 rows, so the table really spans several HOT segments
+            // (creating the index over a populated table would bulk-build one
+            // WARM segment instead).
             "CREATE TABLE t_av_gs(id int, v vector(8));
              CREATE INDEX idx_av_gs ON t_av_gs USING agentvec (v vector_l2_ops)
-                WITH (hot_segment_max_rows = 5, rerank_k = 3);
+                WITH (hot_segment_max_rows = 5);
+             SET hnswsq.ef_search = 200;
              INSERT INTO t_av_gs
-                SELECT g, ('[' || g || ',0,0,0,0,0,0,0]')::vector FROM generate_series(1, 20) AS g;",
+                SELECT g, ('[' || g || ',0,0,0,0,0,0,0]')::vector FROM generate_series(1, 40) AS g;",
         )?;
-        force_index_scan();
-
-        let ids = search_ids("t_av_gs", "v", "<->", "[0,0,0,0,0,0,0,0]", 1);
-        assert_eq!(ids, vec![1]);
-
         let segments = Spi::get_one::<i64>(
             "SELECT count(*) FROM agentvec_index_info('idx_av_gs') WHERE level = 'hot'",
         )?
         .expect("hot segments");
-        assert!(segments > 1, "the table spans several HOT segments");
-        let reranked = Spi::get_one::<i64>("SELECT reranked FROM agentvec_last_scan_stats()")?
-            .expect("reranked");
+        assert!(segments > 1, "the table must span several HOT segments");
+        force_index_scan();
+        assert_eq!(
+            search_ids("t_av_gs", "v", "<->", "[0,0,0,0,0,0,0,0]", 8),
+            vec![1, 2, 3, 4, 5, 6, 7, 8],
+            "segments are merged by exact distance, not concatenated"
+        );
+        Ok(())
+    }
+
+    /// `rerank_k` is gone: the width is the scan's decision, not the user's.
+    #[pg_test]
+    fn test_agentvec_rerank_k_is_not_a_reloption() -> spi::Result<()> {
+        Spi::run("CREATE TABLE t_av_nork(id int, v vector(8))")?;
+        let refused = pg_sys::PgTryBuilder::new(|| {
+            let _ = Spi::run(
+                "CREATE INDEX idx_av_nork ON t_av_nork USING agentvec (v vector_l2_ops)
+                    WITH (rerank_k = 100)",
+            );
+            false
+        })
+        .catch_others(|_| true)
+        .execute();
         assert!(
-            reranked <= 3,
-            "the tranche is global: {segments} segments must not rerank {} candidates",
-            reranked
+            refused,
+            "`rerank_k` must not be accepted: the rerank width is bounded automatically"
         );
         Ok(())
     }

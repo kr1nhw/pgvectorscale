@@ -198,18 +198,15 @@ pub extern "C-unwind" fn agentvec_validate(opclassoid: pg_sys::Oid) -> bool {
 
 /// How much work this backend's most recent `agentvec` scan did.
 ///
-/// A scan gathers candidates by segment estimate and exact-reranks them in
-/// tranches as the executor pulls tuples, so the counters are the direct
-/// measure of the rerank bound (`rerank_k`):
+/// A scan gathers candidates with their distance lower bounds and exact-reranks
+/// them only as far as the bound requires to certify each tuple the executor
+/// pulls, so these counters say exactly how much of the candidate set a query
+/// actually had to resolve:
 ///
 /// * `estimates` — candidates the estimate pass gathered;
 /// * `reranked` — exact distances computed, one heap fetch each;
 /// * `emitted` — tuples handed to the executor (LIMIT stops this);
-/// * `skipped_out_of_order` — candidates a later tranche revealed to be closer
-///   than an already-emitted tuple (non-zero only for filtered or very wide
-///   queries, where the estimate order and the exact order disagree across a
-///   tranche boundary);
-/// * `refills` — tranches reranked.
+/// * `batches` — rerank batches issued.
 ///
 /// ```sql
 /// SELECT * FROM agentvec_last_scan_stats();
@@ -221,8 +218,7 @@ fn agentvec_last_scan_stats() -> TableIterator<
         name!(estimates, i64),
         name!(reranked, i64),
         name!(emitted, i64),
-        name!(skipped_out_of_order, i64),
-        name!(refills, i64),
+        name!(batches, i64),
     ),
 > {
     let stats = unsafe { scan::last_scan_stats() };
@@ -230,8 +226,7 @@ fn agentvec_last_scan_stats() -> TableIterator<
         stats.estimates as i64,
         stats.reranked as i64,
         stats.emitted as i64,
-        stats.skipped_out_of_order as i64,
-        stats.refills as i64,
+        stats.batches as i64,
     )])
 }
 
