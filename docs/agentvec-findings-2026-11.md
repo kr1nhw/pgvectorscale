@@ -372,10 +372,16 @@ at 11.2 GB of the 16 GiB limit — the failure is
 reproduces it identically, so it is pre-existing rather than a regression from
 the scan or memory work, and idle pods are stable (>5 min) while every build is
 followed by a pod recreate. The correlate is the cgroup page cache growing
-~50 MB/s to 7.5-11.4 GB against an LFC of `memory/2` = 8 GiB. Getting the actual
-PANIC needs a scratch pod, because the lifecycle-managed pod loses its
-predecessor's log. `E3 §17.8-§17.10` has the tables, the blockers and the
-measurements.
+~50 MB/s to 7.5-11.4 GB against an LFC of `memory/2` = 8 GiB. **The same build on vanilla PostgreSQL 18.4 does not crash**: it holds its
+designed 1.16 GiB and runs for 19+ minutes (cancelled by hand), while the Neon
+compute dies in 42-356 s with a *smaller* resident set (~110-190 MiB), right
+after the k-means notice — i.e. at the start of pass 2, the second
+`IndexBuildHeapScan` plus the index write path over a multi-GB relation. So this
+is Neon's build path, not vanilla PG and not this code; it matches the symptom
+class already recorded for the patched `IndexBuildHeapScanSample` helper, which
+"crashes the first agentvec build inside a Neon compute". Naming the exact fault
+needs a scratch pod so the container log survives the crash.
+`E3 §17.8-§17.11` has the tables and the measurements.
 
 ---
 
