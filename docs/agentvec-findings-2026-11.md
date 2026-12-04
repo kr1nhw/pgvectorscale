@@ -345,8 +345,28 @@ still resolves everything. With 1-bit codes the bound is loose, so on
 uniform-random data it certifies late; a tighter bound needs an f16/SQ8 rerank
 code stored beside the 1-bit code, which is the follow-up this sets up.
 
-The 1M arm and the `perf` replay remain the open follow-ups; `E3 §17` has the
-full tables.
+**Measured pruning (Cohere, 8cu, `LIMIT 100`, exact per-subset ground truth).**
+"gathered" is the candidate set the scan reads — what the previous version
+reranked in full; "resolved" is what the bound makes it rerank before it can
+certify the rows it emits:
+
+| rows | lists | probes | recall@100 | p50 ms | gathered | resolved | pruned |
+|---|---|---|---|---|---|---|---|
+| 100k | 316 | 1 | 0.2832 | 10.3 | 609 | 158 | **74.0 %** |
+| 100k | 316 | 8 | 0.7337 | 12.0 | 4,803 | 203 | **95.8 %** |
+| 100k | 316 | 32 | 0.9495 | 17.3 | 18,864 | 234 | **98.8 %** |
+| 400k | 632 | 4 | 0.5820 | 13.8 | 7,128 | 213 | **97.0 %** |
+| 400k | 632 | 32 | 0.9370 | 23.6 | 54,036 | 256 | **99.5 %** |
+
+The resolved count is ~2× the LIMIT and *flat* in probes and in table size, so
+latency stops scaling with the probe count (10.3 → 17.3 ms across a 31× growth
+in candidates): what grows is the 1-bit estimate pass, not the 4 KiB-per-candidate
+rerank. At 400k/probes 32 that is 211× less exact work than reranking the pool.
+
+The 10M arm is blocked on the lab, not on this code: a bulk build at 1.78M rows
+kills the compute after ~300 s (reproduced twice; 400k builds fine), and the
+platform terminates long statements even with `suspend_timeout = 0`. `E3 §17.8`
+has the tables and §17.9 the blockers.
 
 ---
 
