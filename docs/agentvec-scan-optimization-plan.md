@@ -44,6 +44,42 @@ Decision rule:
 
 No code changes in this step; it only sizes the later ones.
 
+## Step 0 results — the misses are data movement, not compute
+
+Measurements (`perf record -e LLC-load-misses -c 500 -g`, i.e. sampling *only*
+the misses, on the 0.25c1g tier at probes 32, single-connection loop):
+
+| symbol | 10k | 100k | what it is |
+|---|---|---|---|
+| `__memmove_avx_unaligned_erms` | **42.6 %** | **27.7 %** | our 3 KB vector copy per reranked candidate + Postgres tuple copies |
+| kernel `copy_user_enhanced_fast_string` | **29.3 %** | **47.2 %** | the page read path copying 8 KB pages into userspace (Neon LFC / pageserver) |
+| `avx2` (distance kernels) | 3.5 % | 3.4 % | the actual arithmetic |
+| `_bt_compare`, `btoidcmp` | 1.8 % / 1.1 % | 3.1 % / 1.1 % | the pkey lookup behind each heap fetch |
+| `hash_search_with_hash_value` | 2.5 % | 2.8 % | the tid → tuple map |
+| `PinBuffer`, `LWLockAttemptLock`, `HeapTupleSatisfiesVisibility` | 1.6 / 1.3 / 1.2 % | 1.6 % | buffer management for the fetched rows |
+
+So **75-77 % of LLC misses are bytes being moved**, and only ~3.5 % is the
+distance arithmetic. Neither `sort` nor the FastScan table appears at all in the
+miss profile — those are *CPU* costs, already known from the cycles profile
+(12.7 % and 13.8 %). This reorders the work: the copy is the first target, the
+sort and the FastScan scratch are CPU-side cleanups that follow, and prefetching
+is a last resort for whatever data movement remains.
+
+Revised order:
+
+1. **Zero-copy rerank** (§ Step 2 below): removes the `memmove` line *and* its
+   destination-side misses — we currently write 3 KB into a scratch only to read
+   it back immediately in the distance function.
+2. **Page-copy traffic**: `copy_user` is the kernel copying pages out of the LFC;
+   the rerank already fetches in `(block, offset)` order, so the remaining knob is
+   how many pages the *estimate* pass reads (probes × rows-per-list) — nothing to
+   fix in the scan, but worth confirming that the rerank is not re-faulting pages
+   the estimate pass just touched.
+3. **Select instead of sort** (§ Step 1): 12.7 % CPU at 100k, 0 % of the misses.
+4. **Per-list FastScan scratch** (§ Step 3): 13.8 % CPU at 10k, 0 % of the misses.
+5. **Prefetch** only for what is left after (1)-(2); the decision rule below
+   still applies, but on this evidence there is little left for it to do.
+
 ## Step 1 — the sort should not be a sort (`scan.rs`, `begin_scan`)
 
 Today: `estimates.sort_unstable_by(|a, b| a.dist.total_cmp(&b.dist).then_with(|| a.tid.cmp(&b.tid)))`
