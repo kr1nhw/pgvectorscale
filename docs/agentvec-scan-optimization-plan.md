@@ -1,0 +1,147 @@
+# agentvec scan optimisation — plan and measurement protocol
+
+Branch `agentvec-perf`, cut from `agentvec` @ `b35bdb2` (the bound-driven rerank).
+Everything here is measured against that branch, with `perf`, on the same
+Cohere cells, before and after each step.
+
+## 0. Baseline (already measured, `agentvec` @ `b35bdb2`)
+
+`perf record -F 499 -g` + `perf stat` on the backend PID while a
+single-connection query loop ran (`LIMIT 100`, Cohere 768-d):
+
+| cell | tier | probes | IPS | LLC-load miss | top self symbols |
+|---|---|---|---|---|---|
+| `items_10k` | 0.25c1g | 32 | 1.62 | 56.7 % | `RabitqFastScan::new` 13.8 %, `memmove` 5.9 %, `hash_search` 5.0 %, `_bt_compare` 4.6 %, `residual` 3.7 %, `l2_distance` 3.1 % |
+| `items_100k` | 0.25c1g | 32 | 1.46 | 64.2 % | `memmove` 10.0 %, **sort 12.7 %** (`quicksort` 8.0 + `smallsort` 4.7), `copy_user` 7.8 %, `RabitqFastScan::new` 7.6 %, `_bt_compare` 4.6 %, `l2_distance` 1.9 % |
+| `items_100k` | 1c4g | 32 | 1.66 | 53.0 % | (symbols unresolved on the resize pod; counters only) |
+
+Also on record: `l2_distance` **21.4 % → 3.1 %** (10k) and **16.1 % → 1.9 %**
+(100k) versus the rerank-everything code, and IPC **0.71 → 1.66** at 1c4g
+(E3 §16.4).
+
+## Step 0 — attribute the LLC misses before deciding anything
+
+Run before touching code:
+
+```
+perf_miss.sh items_10k items_10k_av 32 20     # counts + miss-only sampling
+perf_miss.sh items_100k items_100k_av 32 20
+```
+
+It records `perf stat` for `LLC-loads/LLC-load-misses/LLC-stores/...`, then
+`perf record -e LLC-load-misses -c 500 -g` (sample **only the misses**), then
+`perf mem record -t load` for the data side. The question the output answers:
+are the misses on the **reranked vectors** (one 3 KB page per candidate, 150-250
+per query), on the **code batches** (sequential, hardware-prefetched), or on the
+**buffer/metadata** path (`hash_search`, `_bt_compare`)?
+
+Decision rule:
+
+- mostly rerank vectors → prefetch the *next* candidate's page in the rerank
+  loop (software `_mm_prefetch` with a distance of ~2), then re-measure;
+- mostly code batches → nothing to do, that is compulsory traffic;
+- mostly metadata → the win is batching the heap fetches, not prefetching.
+
+No code changes in this step; it only sizes the later ones.
+
+## Step 1 — the sort should not be a sort (`scan.rs`, `begin_scan`)
+
+Today: `estimates.sort_unstable_by(|a, b| a.dist.total_cmp(&b.dist).then_with(|| a.tid.cmp(&b.tid)))`
+over every gathered candidate — 10,611 records × 24 B at 100k/probes 32. That is
+the 12.7 % line.
+
+What the certificate actually consumes is a **prefix**: `frontier()` reads
+`candidates[next].dist` only, and `next` only advances over candidates that were
+reranked (≈ `LIMIT` + slack, 200-300 at `LIMIT 100`).
+
+Plan, smallest change first:
+
+1. **Select, then sort the prefix.** `select_nth_unstable_by(k)` partitions the
+   list so the `k` smallest bounds come first (O(n)), then `sort_unstable_by`
+   only those `k` (O(k log k)). With `k` ≈ 512 the comparison count falls from
+   ~140k to ~22k. Grow `k` (256 → 1024 → …) only when the cursor exhausts the
+   selected prefix, so a wide query still terminates correctly.
+2. **If the prefix sort still shows**, replace it with a **4-pass LSD radix** on
+   the `f32` bit pattern. Distances are non-negative, so IEEE-754 bit order is
+   numeric order; the sort becomes branch-free and SIMD-friendly. Tie-break on
+   the packed `(block, offset)` as a second radix pass, or keep the stable
+   tid order by construction.
+3. Do **not** touch the emission order semantics: the resulting prefix must be
+   byte-identical to today's full sort, including the tid tie-break.
+
+Correctness gates: `test_agentvec_certified_prefix_matches_brute_force` (repo),
+identical `ids` ordering on the E3 cells, and identical
+`estimates/reranked/emitted` counters before/after (proves the width did not
+change).
+
+Expected: removes most of the 12.7 % at 100k; near-zero effect at 10k (2.5k
+candidates).
+
+## Step 2 — `memmove`: one copy too many (`insert.rs`, `HeapVectorReader`)
+
+Today `fetch_into(tid, &mut out)` does:
+
+```
+extract_vector_into(datum, dim, out)   // out.clear(); out.extend_from_slice(slice) → 3 KB memcpy
+preprocess_cosine(out)                 // cosine only, in place
+ExecClearTuple(slot)                   // releases the pin
+```
+
+For an inline vector — the case here, `pg_column_size(embedding) = 3076` at
+768-d, so no TOAST — `pg_detoast_datum` returns the page pointer unchanged and
+the 3 KB copy exists only because the API hands back an owned `Vec`.
+
+Plan:
+
+1. Add `fetch_with(tid, |&[f32]| -> R) -> Option<R>`: compute the distance inside
+   the callback while the buffer is still pinned, and release the pin after it
+   returns. Zero copy for inline vectors.
+2. Keep the owned path only for datums that were actually detoasted
+   (external/compressed): there the copy is unavoidable, but compute from *that*
+   copy rather than copying a second time.
+3. Cosine: `preprocess_cosine` mutates in place, so
+
+   - either normalize the **query** once per scan and use the un-normalized dot
+     with the ‖r‖ division (`1 − ⟨q,r⟩/(‖q‖‖r‖)`), which needs no per-candidate
+     mutation, or
+   - fall back to the copying path for cosine indexes only.
+
+Correctness gates: same `ids` ordering on the E3 cells,
+`test_agentvec_rerank_agrees_with_exhaustive_scan` and
+`test_agentvec_certified_prefix_matches_brute_force` green, and — for cosine —
+`test_agentvec_cosine_and_inner_product_ops` green with distances unchanged to
+the last bit where possible.
+
+Expected: removes the 5.9 % (10k) / 10.0 % (100k) `memmove` share minus the
+Postgres-side copies it cannot touch; the residual should be Postgres's own
+tuple/row copies.
+
+## Step 3 — per-list FastScan table cost (`ivf/scan.rs:133-135`)
+
+`RabitqFastScan::new` is called **once per probed list** (each list has its own
+centroid, so the query residual and therefore the table differ). Per call:
+`build_table` allocates `dim/4 × 16` f32 (12 KB at 768-d) and `quantize_table`
+allocates 3 KB `Vec<u8>`, plus `rotate_query_residual` allocates two 3 KB
+vectors — ~128 allocations and ~400k ops per query at `probes = 32`.
+
+Plan: a scan-state scratch so the four buffers are reused across lists (no
+per-list malloc), fuse `build_table` + `quantize_table` into one pass (compute
+min/max while filling), and hoist the rotation scratch. Expected: most of the
+13.8 % (10k) / 7.6 % (100k).
+
+## Measurement protocol (every step)
+
+For each step, on the same cells:
+
+1. `cargo pgrx test pg18 agentvec` — all 38+ tests green.
+2. Build the image (`build2.sh`), bake to a new tag, roll it out.
+3. `perf_cell.sh items_10k items_10k_av 32 25` and `items_100k items_100k_av 32 25`
+   → IPS, LLC misses, top symbols.
+4. `cohere_sweep2.sh` for recall@100 + p50/p95 + stage counters, to prove the
+   answer did not change.
+5. Compare against the §0 baseline row by row; keep a table per step.
+
+Environment notes for this box: mark the compute pod busy in `/data/e4/busy/<id>`
+before any run longer than two minutes (the E4 reaper deletes older pods — E3
+§17.12), and note that a `compute-resize-*` pod does not resolve `perf` symbols
+from the host, so profile after the resize settles on a `compute-db-*` pod.
