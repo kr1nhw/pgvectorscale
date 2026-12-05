@@ -820,10 +820,25 @@ impl HeapVectorReader {
         self.dim
     }
 
-    /// Copy the live row's vector into `out` (reusing its allocation) and
-    /// return `true`; `false` when the row is not visible to the active
-    /// snapshot — deleted, or updated away while the caller was working.
-    pub unsafe fn fetch_into(&self, tid: pg_sys::ItemPointerData, out: &mut Vec<f32>) -> bool {
+    /// Run `f` on the live row's vector **while its page is pinned**, so an
+    /// inline vector is consumed in place and nothing is copied.
+    ///
+    /// Returns `None` when the row is not visible to the active snapshot —
+    /// deleted, or updated away while the caller was working.  The slice handed
+    /// to `f` lives in the pinned page, or in a detoasted copy this call owns and
+    /// frees, so `f` must not retain it: the signature is the only thing keeping
+    /// that safe, which is why this returns a value instead of a slice.
+    ///
+    /// A vector that fits the tuple is stored inline (768-d measures 3 KB), so
+    /// `pg_detoast_datum` hands back the page pointer and the rerank reads the
+    /// bytes exactly once.  Only an external or compressed datum costs a copy,
+    /// and then it is one — the old `fetch_into` copied a second time into a
+    /// scratch buffer that the distance function read immediately after.
+    pub unsafe fn fetch_with<R>(
+        &self,
+        tid: pg_sys::ItemPointerData,
+        f: impl FnOnce(&[f32]) -> R,
+    ) -> Option<R> {
         let mut htup: pg_sys::HeapTupleData = std::mem::zeroed();
         // PG18's heap_fetch reads the TID from the tuple's t_self.
         htup.t_self = tid;
@@ -835,7 +850,7 @@ impl HeapVectorReader {
             &mut buffer,
             true,
         ) {
-            return false;
+            return None;
         }
         // Transfer OUR heap_fetch pin to the slot (ExecStorePinnedBufferHeapTuple,
         // transfer_pin=true): plain ExecStoreBufferHeapTuple pins the buffer
@@ -845,19 +860,53 @@ impl HeapVectorReader {
         pg_sys::ExecStorePinnedBufferHeapTuple(&mut htup, self.slot, buffer);
         let mut isnull = false;
         let datum = pg_sys::slot_getattr(self.slot, self.attnum, &mut isnull);
-        let found = if isnull {
-            false
+        let out = if isnull {
+            None
         } else {
-            extract_vector_into(datum, self.dim, out);
-            if self.distance_type == DistanceType::Cosine {
-                preprocess_cosine(out);
+            let raw = datum.cast_mut_ptr::<pg_sys::varlena>();
+            let detoasted = pg_sys::pg_detoast_datum(raw);
+            let pg_vec = detoasted.cast::<PgVectorInternal>();
+            let dim = (*pg_vec).dim as usize;
+            if dim != self.dim {
+                // Free first: `error!` does not return.
+                if detoasted != raw {
+                    pg_sys::pfree(detoasted.cast());
+                }
+                pg_sys::ExecClearTuple(self.slot);
+                error!(
+                    "agentvec: vector has {} dimensions, index expects {}",
+                    dim, self.dim
+                );
             }
-            true
+            let r = f((*pg_vec).to_slice());
+            if detoasted != raw {
+                pg_sys::pfree(detoasted.cast());
+            }
+            Some(r)
         };
         // Release the slot's pin (the transferred heap_fetch pin) explicitly,
         // leaving the slot empty for the next row.
         pg_sys::ExecClearTuple(self.slot);
-        found
+        out
+    }
+
+    /// Copy the live row's vector into `out` (reusing its allocation) and
+    /// return `true`; `false` when the row is not visible to the active
+    /// snapshot.
+    ///
+    /// Kept for the callers that need the entries as values — cosine, whose
+    /// stored vector has to be normalised before the distance is taken and so
+    /// cannot be read straight off a read-only page, and consolidation, which
+    /// needs the vector across two passes.  Everything else uses [`fetch_with`].
+    pub unsafe fn fetch_into(&self, tid: pg_sys::ItemPointerData, out: &mut Vec<f32>) -> bool {
+        self.fetch_with(tid, |values| {
+            out.clear();
+            out.extend_from_slice(values);
+            if self.distance_type == DistanceType::Cosine {
+                preprocess_cosine(out);
+            }
+        })
+        .is_some()
     }
 
     /// Prefetch the heap pages a batch of candidates is about to read.

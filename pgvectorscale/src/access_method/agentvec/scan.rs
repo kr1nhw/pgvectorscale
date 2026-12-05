@@ -516,17 +516,31 @@ unsafe fn rerank_batch(scan: pg_sys::IndexScanDesc, state: &mut AgentVecScanStat
             super::insert::HeapVectorReader::new(&index_rel, state.dim, state.distance_type);
         fetched.sort_unstable_by_key(|c| (c.tid.block_number, c.tid.offset));
         reader.prefetch(fetched.iter().map(|c| c.tid));
-        let distance_fn = state.distance_type.get_distance_function();
+        let dist_type = state.distance_type;
+        let distance_fn = dist_type.get_distance_function();
+        let query = state.query.as_slice();
         for cand in fetched {
             let mut tid_data = pg_sys::ItemPointerData::default();
             cand.tid.to_item_pointer_data(&mut tid_data);
-            if reader.fetch_into(tid_data, &mut state.vector) {
+            // The exact distance is taken *inside* the fetch, while the page is
+            // pinned: an inline vector (768-d is 3 KB, so this is the normal
+            // case) is then read once and copied not at all.  Cosine keeps the
+            // owned path — it needs the vector normalised, which a read-only
+            // page cannot be.
+            let measured = if dist_type == DistanceType::Cosine {
+                let scratch = &mut state.vector;
+                reader
+                    .fetch_into(tid_data, scratch)
+                    .then(|| operator_units(dist_type, distance_fn(query, scratch)))
+            } else {
+                reader.fetch_with(tid_data, |values| {
+                    operator_units(dist_type, distance_fn(query, values))
+                })
+            };
+            if let Some(dist) = measured {
                 state.stats.reranked += 1;
                 batch.push(DistTid {
-                    dist: operator_units(
-                        state.distance_type,
-                        distance_fn(&state.query, &state.vector),
-                    ),
+                    dist,
                     tid: cand.tid,
                     exact: true,
                 });
