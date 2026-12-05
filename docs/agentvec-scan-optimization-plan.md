@@ -121,6 +121,47 @@ Decision rule after that attempt: `memmove` < 5 % of misses **and** < 3 % of cyc
 ⇒ copy work finished, and the queue returns to select-instead-of-sort (12.7 % of
 cycles at 100k).
 
+### Re-run of the miss profile: the compaction was the wrong suspect
+
+Scaling the probe count on the same cell separates fixed from proportional cost
+(miss-sampled, 100k and 10k, 0.25c1g):
+
+| cell | probes | posting payload/query | `memmove` | kernel `copy_user` |
+|---|---|---|---|---|
+| 100k | 1 | ~35 KB | **50.7 %** | 5.2 % |
+| 100k | 8 | ~281 KB | 40.7 % | 23.4 % |
+| 100k | 32 | ~1,125 KB | 27.5 % | **47.6 %** |
+| 10k | 1 | ~11 KB | **63.3 %** | 3.8 % |
+| 10k | 32 | ~365 KB | 40.5 % | 29.8 % |
+
+`memmove` is *largest* when the posting payload is *smallest*, and `copy_user`
+grows with the payload. So `read_burst`'s per-page compaction is **not** the
+dominant memmove — it is a **fixed, per-query** cost:
+
+`begin_scan` → `IvfCentroidPage::load` (once per query per WARM segment):
+
+```rust
+for item in tape.read(pointer) { buf.extend_from_slice(item.get_data_slice()); }  // memmove of the whole page
+rkyv::from_bytes::<IvfCentroidPage>(&buf)                                          // deserialise into Vec<Vec<f32>>
+```
+
+At 100k the centroid page is 316 × 768 × 4 B ≈ **970 KB per query** (10k: 100 ×
+768 × 4 ≈ 307 KB), and rkyv then materialises it as 316 separately allocated
+`Vec<f32>` — a second copy plus 316 allocations, every query, whatever the probe
+count. The directory is parsed the same way (much smaller).
+
+**Corrected next target: stop re-reading and re-parsing the centroid page per
+query.** The IVF payload of a WARM segment is immutable by design (that is why
+consolidation rewrites it whole), so a backend-local cache keyed by
+`(segment_id, header.block_number, directory pointer)` is safe and would remove
+~1 MB of memmove and ~316 allocations from *every* query — the fixed cost that
+hurts the interactive, low-probe case most. Fallbacks in order: read the centroids
+in place (no `Vec<Vec<f32>>`) so only the page bytes move, then consider the
+compaction.
+
+Decision rule after that: if `memmove` < 5 % of misses at probes 1 **and** 32, the
+copy work is finished; otherwise take the next item from that ordering.
+
 ## Step 1 — the sort should not be a sort (`scan.rs`, `begin_scan`)
 
 Today: `estimates.sort_unstable_by(|a, b| a.dist.total_cmp(&b.dist).then_with(|| a.tid.cmp(&b.tid)))`
