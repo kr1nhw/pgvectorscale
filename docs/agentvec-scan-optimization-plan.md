@@ -80,6 +80,47 @@ Revised order:
 5. **Prefetch** only for what is left after (1)-(2); the decision rule below
    still applies, but on this evidence there is little left for it to do.
 
+## Implementation result: zero-copy rerank (the revised order's step 1)
+
+Image `lakeon-compute-v17:p1`, same cells, 0.25c1g, probes 32, single connection:
+
+| cell | IPS | LLC-load miss | `memmove` (cycles) | `copy_user` (cycles) | misses in `memmove` |
+|---|---|---|---|---|---|
+| 10k | 1.62 → **1.66** | 56.7 → 58.9 % | 5.9 → **5.6 %** | 2.8 → 2.9 % | 42.6 → **40.6 %** |
+| 100k | 1.46 → **1.51** | 64.2 → **62.9 %** | 10.0 → **8.1 %** | 7.8 → 6.8 % | not re-measured |
+
+Gates: `cargo pgrx test pg18 agentvec` 38 passed; counters keep their shape —
+`estimates/reranked/emitted/batches` = 4,254/160/100/5 (10k) and 16,829/192/100/6
+(100k), i.e. still ~2 × LIMIT resolved and 100 emitted.
+
+**The copy was not the main `memmove`.** It bought ~2 points at 100k and ~0.3 at
+10k, so by the decision table above (`__memmove` still > 15 % of misses → the
+residual is not the rerank) the next target is whoever else moves bytes. Two
+candidates were checked in the code and one survives:
+
+* **`IvfEntryReader::for_each_slice` → `read_burst` is the memmove.** It reads the
+  segment's pages with `smgrreadv` into page-sized slots, then *compacts* them with
+  a per-page `std::ptr::copy(item, base + dst, len)` so the SoA stream parses as
+  one contiguous range. At probes 32 on 10k that is ~313 KB of payload moved per
+  query — comparable to the ~450 KB of vector copies this step removed, which is
+  why the profile barely noticed.
+* Postgres-side copying (`vector.so`, tuple copies) accounts for the rest and is
+  not ours to remove.
+
+**Next target: the burst compaction** (options in order of plausibility):
+
+1. **Parse with a page stride** instead of compacting — `IvfEntrySlice` takes
+   `(scratch, nblocks, payload_len)` and indexes each SoA array through the page
+   headers; zero memmove, at the cost of a strided accessor on the hot path.
+2. Read only the bytes the estimate needs (codes + `sum_of_x2` + `scale` +
+   `margin_factor` ≈ 108 of 114 B) — not worth it.
+3. If (1) costs more in accessors than it saves, keep the compaction and stop: it
+   is then bandwidth the design accepts.
+
+Decision rule after that attempt: `memmove` < 5 % of misses **and** < 3 % of cycles
+⇒ copy work finished, and the queue returns to select-instead-of-sort (12.7 % of
+cycles at 100k).
+
 ## Step 1 — the sort should not be a sort (`scan.rs`, `begin_scan`)
 
 Today: `estimates.sort_unstable_by(|a, b| a.dist.total_cmp(&b.dist).then_with(|| a.tid.cmp(&b.tid)))`
