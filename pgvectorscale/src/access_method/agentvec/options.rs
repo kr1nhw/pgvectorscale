@@ -344,6 +344,21 @@ pub static BOUND_SIGMA: pgrx::GucSetting<f64> = pgrx::GucSetting::<f64>::new(1.5
 /// `(router_top_m * 8).max(64)`).
 pub static ROUTER_EF_SEARCH: pgrx::GucSetting<i32> = pgrx::GucSetting::<i32>::new(0);
 
+/// Query-time override for `ivf_probes` (`0` = use the index reloption).
+pub static IVF_PROBES: pgrx::GucSetting<i32> = pgrx::GucSetting::<i32>::new(0);
+
+/// Return the effective `ivf_probes` count for a scan or cost estimate,
+/// preferring the session/transaction `agentvec.ivf_probes` GUC when > 0.
+#[inline]
+pub fn effective_ivf_probes(relopt_probes: u16) -> u16 {
+    let guc = IVF_PROBES.get();
+    if guc > 0 {
+        guc.min(32768) as u16
+    } else {
+        relopt_probes
+    }
+}
+
 /// Hard cap on total candidates retained across all searched segments in a
 /// single `agentvec` query (`0` = derive automatically from `work_mem`, AV-28b).
 pub static MAX_SCAN_CANDIDATES: pgrx::GucSetting<i32> = pgrx::GucSetting::<i32>::new(0);
@@ -497,6 +512,16 @@ pub unsafe fn init() {
         &ROUTER_EF_SEARCH,
         0,
         4096,
+        pgrx::GucContext::Userset,
+        pgrx::GucFlags::default(),
+    );
+    pgrx::GucRegistry::define_int_guc(
+        c"agentvec.ivf_probes",
+        c"Override ivf_probes for agentvec WARM/COLD segment scans (0 = use index reloption)",
+        c"When > 0, probes this many IVF lists per activated WARM/COLD segment for the current session or transaction.",
+        &IVF_PROBES,
+        0,
+        32768,
         pgrx::GucContext::Userset,
         pgrx::GucFlags::default(),
     );

@@ -100,7 +100,7 @@ All options are per-index reloptions stored in `pg_class.reloptions`:
 | `cold_segment_target_rows` | 1 – 2,000,000,000 | 10,000,000 | Row threshold at which a newly consolidated or compacted segment is promoted to `COLD`. |
 | `rabitq_bits` | 1 – 8 | 1 | RaBitQ bits per dimension for WARM/COLD segments (`1`, `2`, `4`, or `8` recommended; multi-bit applies calibrated `margin_bit_scale` to cut reranks). |
 | `ivf_lists` | 1 – 2047 | 100 | IVF centroids per WARM/COLD segment. Hard-capped at `2047` by the router's 11-bit `(segment_id, list_id + 1)` encoding. |
-| `ivf_probes` | 1 – 32768 | 10 | IVF lists probed per activated WARM/COLD segment. |
+| `ivf_probes` | 1 – 32768 | 10 | Default IVF lists probed per activated WARM/COLD segment (overridable at query time via `agentvec.ivf_probes`). |
 | `router_top_m` | 1 – 32768 | 8 | Maximum WARM/COLD segments the centroid router activates per query. |
 | `router_group_top_m` | 1 – 32768 | 2 | Reserved: maximum segments activated per logical group. |
 | `migration_batch_rows` | 1 – 2,000,000,000 | 5,000 | Row budget per background maintenance pass. |
@@ -158,6 +158,7 @@ All GUCs are `USERSET` (`SET`-able per session or transaction):
 | GUC | Range | Default | Meaning |
 | :--- | :--- | :--- | :--- |
 | `agentvec.bound_sigma` | 0.0 – 10.0 | 1.5 | $z$-sigma multiplier on the RaBitQ probabilistic lower bound. Raising it widens the safety margin (higher recall, slightly more heap reranks); `0.0` uses the raw point estimate. |
+| `agentvec.ivf_probes` | 0 – 32768 | 0 | Query-time override for IVF lists probed per activated WARM/COLD segment (`0` = use the index's `ivf_probes` reloption). |
 | `agentvec.router_ef_search` | 0 – 4096 | 0 | Override for centroid router `ef_search`. `0` uses adaptive `max(router_top_m * 8, 64)`. |
 | `agentvec.max_scan_candidates` | 0 – 2,000,000,000 | 0 | Hard cap on total candidates buffered across all segments per query. `0` derives the cap automatically from `work_mem`. |
 | `agentvec.centroid_cache_mb` | 1 – 4096 | 32 | Per-backend LRU byte budget (MiB) for immutable `IvfCentroidPage`s, keyed by `(Oid, RelFileNumber, segment_id, ItemPointer)`. |

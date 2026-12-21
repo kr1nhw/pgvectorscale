@@ -508,7 +508,8 @@ unsafe fn begin_scan(scan: pg_sys::IndexScanDesc, state: &mut AgentVecScanState)
                         list_directory_pointer,
                     );
 
-                let probes = options.get_ivf_probes() as usize;
+                let probes =
+                    super::options::effective_ivf_probes(options.get_ivf_probes()) as usize;
                 let live = list_directory.live_lists(&index_rel, probes);
                 let nearest = crate::access_method::ivf::simd::find_probe_lists(
                     &state.query,

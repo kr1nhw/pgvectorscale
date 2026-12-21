@@ -402,6 +402,7 @@ pub unsafe extern "C-unwind" fn agentvec_amcostestimate(
         }
     }
 
+    probes = options::effective_ivf_probes(probes.max(1.0) as u16) as f64;
     let probe_fraction = (probes / lists).clamp(0.001, 1.0);
     let routed_tuples = total_index_tuples.min(router_top_m * warm_target) * probe_fraction;
     let hot_ef = (crate::access_method::hnswsq::options::HNSW_EF_SEARCH
