@@ -579,11 +579,14 @@ pub unsafe fn seal_hot_and_open_new(index: &PgRelation, expected_hot_id: u64) ->
             return false;
         }
         let header_pointer = segment.header;
-        // Freeze the active chain.  This takes the header lock while holding
-        // the meta lock, which is the documented order.
+        // Freeze the active chain and mark the header state sealed so any
+        // concurrent inserter waiting on the region barrier observes the seal
+        // under lock and retries on the new HOT segment.  This takes the
+        // header lock while holding the meta lock (the documented order).
         let (vector_count, live_count, dead_count) =
             AgentVecSegmentHeader::update(index, header_pointer.block_number, |header| {
                 header.seal_active();
+                header.state = SegmentState::QueuedForMigration as u8;
                 (
                     header.num_entries,
                     header.live_entries(),
@@ -688,13 +691,11 @@ pub unsafe fn insert_entry(
     // it on the HNSW path was pure per-row allocation and copying.
     let mut flat_entry: Option<Vec<u8>> = None;
 
-    // Bounded: the first pass may have to create a segment, the second may
-    // have to seal a full one, and the third appends.  The meta page the caller
-    // parsed is reused on the fast path; the slow paths republish the directory
-    // and therefore re-read it, so the retry sees the new pool instead of a
-    // stale pointer.
+    // Bounded retry loop: covers initial pool creation, sealing a full
+    // segment, and retrying when a concurrent seal closes the chosen segment
+    // before we acquire its lock.
     let mut refreshed: Option<AgentVecMetaPage> = None;
-    for _attempt in 0..4 {
+    for _attempt in 0..8 {
         let meta = refreshed.as_ref().unwrap_or(meta);
         let pool = resolve_hot_pool(index, meta, options);
         let Some(hot) = pool.first().copied() else {
@@ -717,6 +718,12 @@ pub unsafe fn insert_entry(
 
         // The directory copy of the count may lag; the header is authoritative.
         let header = AgentVecSegmentHeader::load(index, hot.header);
+        if header.state() != SegmentState::Published {
+            // Segment was sealed concurrently: reload the pool and retry.
+            invalidate_hot_pool_cache();
+            refreshed = Some(AgentVecMetaPage::fetch(index));
+            continue;
+        }
         if header.num_entries >= max_rows {
             // Sealing republishes the directory and therefore refreshes the
             // pool on the next attempt, which is how the writer moves on to a
@@ -729,11 +736,20 @@ pub unsafe fn insert_entry(
         if hot.algorithm == SegmentAlgorithm::Flat {
             let entry_bytes = flat_entry
                 .get_or_insert_with(|| flat::encode_entry(heap_tid, &stored, flat::STATE_LIVE));
-            AgentVecSegmentHeader::update(index, hot.header.block_number, |header| {
+            let appended = AgentVecSegmentHeader::update(index, hot.header.block_number, |header| {
+                if header.state() != SegmentState::Published {
+                    return false;
+                }
                 let active = header.active.take();
                 header.active = Some(flat::append_entry(index, active, entry_bytes));
                 header.num_entries += 1;
+                true
             });
+            if !appended {
+                invalidate_hot_pool_cache();
+                refreshed = Some(AgentVecMetaPage::fetch(index));
+                continue;
+            }
             return hot.segment_id;
         }
 
@@ -746,14 +762,14 @@ pub unsafe fn insert_entry(
         // context), and without the reset they accumulate ~100 KB/row in bulk
         // builds.
         let mut insert_ctx = pgrx::PgMemoryContexts::new("agentvec hnsw insert temporary context");
-        let segment_id = insert_ctx.switch_to(|_| {
+        let inserted = insert_ctx.switch_to(|_| {
             let base = hot.code_root.block_number;
             let support = crate::access_method::hnswsq::utils::init_support(index.as_ptr(), base);
             let mut encoded = vec![0u8; support.codec.vector_bytes()];
             let clamped = support.codec.encode_into(&stored, &mut encoded);
             let mut tid_data = pg_sys::ItemPointerData::default();
             heap_tid.to_item_pointer_data(&mut tid_data);
-            crate::access_method::hnswsq::insert::insert_tuple_on_disk(
+            let ok = crate::access_method::hnswsq::insert::insert_tuple_on_disk_checked(
                 index.as_ptr(),
                 base,
                 &support,
@@ -761,14 +777,22 @@ pub unsafe fn insert_entry(
                 &tid_data,
                 building,
                 clamped,
+                || AgentVecSegmentHeader::load(index, hot.header).state() != SegmentState::Published,
             );
-            AgentVecSegmentHeader::update(index, hot.header.block_number, |header| {
-                header.num_entries += 1;
-            });
-            hot.segment_id
+            if ok {
+                AgentVecSegmentHeader::update(index, hot.header.block_number, |header| {
+                    header.num_entries += 1;
+                });
+            }
+            ok
         });
         drop(insert_ctx);
-        return segment_id;
+        if !inserted {
+            invalidate_hot_pool_cache();
+            refreshed = Some(AgentVecMetaPage::fetch(index));
+            continue;
+        }
+        return hot.segment_id;
     }
     error!("agentvec: could not resolve a HOT segment to insert into");
 }
@@ -776,15 +800,14 @@ pub unsafe fn insert_entry(
 /// Reads the exact heap vector of a live row — the conversion source for
 /// calibrated HOT layouts, whose inline bytes clamp, and for the exact rerank.
 ///
-/// The heap relation is opened once and one `TTSOpsBufferHeapTuple` slot is
-/// reused for every row, because the callers are bulk readers: a bounded scan
-/// exact-reranks up to `search_candidates` scattered rows and consolidation
-/// walks a whole segment.  Doing `table_open`/`table_close` and
-/// `MakeSingleTupleTableSlot`/`ExecDropSingleTupleTableSlot` per row put one
-/// lock-table round trip and two pallocs on top of the `heap_fetch` the work
-/// actually needs.
+/// The heap relation is opened once (or borrowed from the active index scan's
+/// `heapRelation`) and one `TTSOpsBufferHeapTuple` slot is reused for every
+/// row, because the callers are bulk readers: a bounded scan exact-reranks up
+/// to `search_candidates` scattered rows and consolidation walks a whole
+/// segment.
 pub struct HeapVectorReader {
     heap_rel: *mut pg_sys::RelationData,
+    owns_heap_rel: bool,
     slot: *mut pg_sys::TupleTableSlot,
     /// The heap tuple's attnum of the indexed vector column, from the index
     /// catalog's `indkey` (agentvec supports exactly one indexed column).  A
@@ -808,6 +831,30 @@ impl HeapVectorReader {
             pg_sys::MakeSingleTupleTableSlot((*heap_rel).rd_att, &pg_sys::TTSOpsBufferHeapTuple);
         Self {
             heap_rel,
+            owns_heap_rel: true,
+            slot,
+            attnum,
+            dim,
+            distance_type,
+        }
+    }
+
+    /// Construct a reader borrowing an already-open `heap_rel` (such as
+    /// `(*scan).heapRelation` during an index scan), avoiding a redundant
+    /// `table_open`/`table_close` lock round-trip per scan or batch.
+    pub unsafe fn from_heap_rel(
+        heap_rel: pg_sys::Relation,
+        index: &PgRelation,
+        dim: usize,
+        distance_type: DistanceType,
+    ) -> Self {
+        let rd_index = (*index.as_ptr()).rd_index;
+        let attnum = *(*rd_index).indkey.values.as_ptr() as i32;
+        let slot =
+            pg_sys::MakeSingleTupleTableSlot((*heap_rel).rd_att, &pg_sys::TTSOpsBufferHeapTuple);
+        Self {
+            heap_rel,
+            owns_heap_rel: false,
             slot,
             attnum,
             dim,
@@ -956,7 +1003,9 @@ impl Drop for HeapVectorReader {
         unsafe {
             pg_sys::ExecClearTuple(self.slot);
             pg_sys::ExecDropSingleTupleTableSlot(self.slot);
-            pg_sys::table_close(self.heap_rel, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+            if self.owns_heap_rel {
+                pg_sys::table_close(self.heap_rel, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
+            }
         }
     }
 }

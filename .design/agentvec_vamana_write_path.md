@@ -481,3 +481,27 @@ metrics, and the per-cell estimates). Summary:
 3. **`ieeefp8` vs `f8`** for ordinary nodes: `ieeefp8` is stateless (right for a
    write buffer that starts empty), `f8` is calibrated (better recall, needs retraining).
    Recommendation: `ieeefp8` default, `f8` opt-in.
+
+## 11. Audit resolutions (2026-12, AV-16)
+
+Four design invariants resolved before v2 implementation begins:
+
+1. **Element node-kind & segment tagging**: `ElementTupleData` padding bytes carry
+   `node_kind` (`0 = ordinary`, `1 = centroid`) and `segment_id` (`u32`, split across
+   `_pad2`/`_pad3` or packed into a 4-byte aligned slot), and `hnswsq` metapage
+   `version` MUST be validated on every `init_support` / `get_meta_page_info` so v2
+   regions never silently misparse v1 tuples. `segment_id` is strictly bounded to
+   `1..InvalidBlockNumber` and `list_id + 1 <= MaxOffsetNumber` (2048) until the
+   dedicated node-tag layout lands.
+2. **Single-writer rewrite serialization**: region rewrites acquire a non-blocking
+   per-index page lock (`ConditionalLockPage` on `CONSOLIDATE_LOCK_PAGE`) before
+   claiming a frozen region, preventing concurrent maintenance workers or manual
+   `agentvec_rewrite` calls from duplicating rows.
+3. **Router centroid pruning on rotation**: step 5 of §4.3 re-inserts centroids ONLY
+   for segments whose directory state is `Published` in the snapshot captured at step 1,
+   dropping retired segments so the centroid graph does not accumulate dead nodes across
+   rotations.
+4. **Unlogged index `INIT_FORKNUM` contract**: `ambuildempty` writes block 0 of
+   `INIT_FORKNUM` via `log_newpage_buffer` with an empty v3 meta page (`write_region = 0`,
+   empty `frozen_regions`, invalid `directory`), so post-crash recovery yields a valid
+   empty index whose first insert lazily allocates the write region.

@@ -273,18 +273,18 @@ unsafe fn ambuild_body(
     return_finish(&index_rel, reltuples, indtuples)
 }
 
-/// Build an empty index image.
+/// Build an empty index image on `INIT_FORKNUM` for unlogged indexes (AV-10).
 ///
-/// NOTE: this writes the image to the relation's main fork, like the IVF AM on
-/// this branch does.  A fully correct implementation must also write the
-/// `INIT_FORKNUM` image that crash recovery copies for unlogged relations;
-/// that needs a fork-aware page writer and is tracked as a known limitation.
+/// PostgreSQL copies `INIT_FORKNUM` over `MAIN_FORKNUM` after crash recovery.
+/// Writing an empty `AgentVecMetaPage` (with an invalid directory pointer and
+/// `hot_segment_id = 0`) is sufficient: scans see an empty directory and the
+/// first post-recovery insert lazily opens the initial HOT pool.
 #[pg_guard]
 pub extern "C-unwind" fn ambuildempty(index: pg_sys::Relation) {
     unsafe {
         let index_rel = PgRelation::from_pg(index);
         let distance_type = index_distance_type(index);
         let num_dimensions = index_dimensions(&index_rel);
-        write_empty_index(&index_rel, distance_type, num_dimensions);
+        AgentVecMetaPage::create_init_fork(&index_rel, num_dimensions as u32, distance_type);
     }
 }

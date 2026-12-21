@@ -857,12 +857,43 @@ pub unsafe fn insert_tuple_on_disk(
     building: bool,
     clamped: bool,
 ) -> bool {
+    insert_tuple_on_disk_checked(index, base, support, value, heaptid, building, clamped, || {
+        false
+    })
+}
+
+/// Variant of [`insert_tuple_on_disk`] that runs `is_sealed` after acquiring
+/// the region update lock (and again if it upgrades from `ShareLock` to
+/// `ExclusiveLock`).  If `is_sealed()` returns `true`, the lock is released
+/// and `false` is returned without modifying the region.
+///
+/// This closes the TOCTOU window where an insert resolves a HOT segment before
+/// a concurrent seal takes the exclusive region barrier and seals the segment:
+/// once the barrier drops, the waiting insert acquires `ShareLock`, observes
+/// `is_sealed() == true`, and retries on the new HOT segment.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn insert_tuple_on_disk_checked(
+    index: pg_sys::Relation,
+    base: pg_sys::BlockNumber,
+    support: &Support,
+    value: &[u8],
+    heaptid: &pg_sys::ItemPointerData,
+    building: bool,
+    clamped: bool,
+    is_sealed: impl Fn() -> bool,
+) -> bool {
     let mut lockmode = pg_sys::ShareLock as pg_sys::LOCKMODE;
 
-    // Get a shared lock. This allows vacuum to ensure no in-flight inserts
-    // before repairing graph. Use a page lock so it does not interfere with
-    // buffer locks (or reads when vacuuming).
+    // Get a shared lock. This allows vacuum and segment sealing to ensure no
+    // in-flight inserts before repairing or freezing the graph. Use a page
+    // lock so it does not interfere with buffer locks (or reads when
+    // vacuuming).
     pg_sys::LockPage(index, update_lock_page(base), lockmode);
+
+    if is_sealed() {
+        pg_sys::UnlockPage(index, update_lock_page(base), lockmode);
+        return false;
+    }
 
     // Get m and entry point
     let mut m = 0usize;
@@ -899,6 +930,13 @@ pub unsafe fn insert_tuple_on_disk(
         // Get exclusive lock
         lockmode = pg_sys::ExclusiveLock as pg_sys::LOCKMODE;
         pg_sys::LockPage(index, update_lock_page(base), lockmode);
+
+        // Re-check after releasing ShareLock: a seal may have taken the
+        // exclusive barrier in the gap between UnlockPage and LockPage.
+        if is_sealed() {
+            pg_sys::UnlockPage(index, update_lock_page(base), lockmode);
+            return false;
+        }
 
         // Get latest entry point after lock is acquired
         entry = get_entry_point(index, base);

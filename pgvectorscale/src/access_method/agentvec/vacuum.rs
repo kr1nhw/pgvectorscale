@@ -135,12 +135,89 @@ pub unsafe extern "C-unwind" fn ambulkdelete(
                 pg_sys::pfree(res as *mut std::os::raw::c_void);
             }
             SegmentAlgorithm::IvfRaBitQ => {
-                // Immutable payload: no per-entry tombstones — the IVF SoA
-                // wire format has no state byte and stays untouched.  Dead
-                // rows are filtered by heap visibility; segment-level
-                // compaction (phase 10) is the structural fix.
-                let header = AgentVecSegmentHeader::load(&index_rel, segment.header);
-                total_live += header.live_entries();
+                // Immutable payload: no per-entry tombstones in the SoA wire
+                // format, so VACUUM streams the stored TIDs through `callback`
+                // and updates `header.dead_entries` to the exact current dead
+                // count (making dead-row churn visible to `agentvec_index_info()`
+                // and future segment compaction, AV-09).
+                let base = segment.code_root.block_number;
+                let ivf_meta =
+                    crate::access_method::ivf::meta_page::IvfMetaPage::fetch(&index_rel, base);
+                let Some(list_dir_ptr) = ivf_meta.get_list_directory_pointer() else {
+                    let header = AgentVecSegmentHeader::load(&index_rel, segment.header);
+                    total_live += header.live_entries();
+                    continue;
+                };
+                let list_directory =
+                    crate::access_method::ivf::list_directory::IvfListDirectory::load_at(
+                        &index_rel,
+                        list_dir_ptr,
+                    );
+                let mut entry_reader =
+                    crate::access_method::ivf::entry::IvfEntryReader::new(&index_rel);
+                let mut tids: Vec<ItemPointer> = Vec::new();
+                let mut seg_live: u64 = 0;
+                let mut seg_dead: u64 = 0;
+
+                for list_id in 0..list_directory.num_lists() {
+                    let Some(list_meta) = list_directory.get_list(list_id as u16) else {
+                        continue;
+                    };
+                    if !list_meta.header.is_valid() {
+                        continue;
+                    }
+                    let list_header = crate::access_method::ivf::segment::IvfListHeader::load(
+                        &index_rel,
+                        list_meta.header,
+                    );
+                    if !list_header.segment_list.is_valid() {
+                        continue;
+                    }
+                    let seg_list = crate::access_method::ivf::segment::IvfSegmentList::load(
+                        &index_rel,
+                        list_header.segment_list,
+                    );
+                    for ivf_seg in &seg_list.segments {
+                        if ivf_seg.num_blocks == 0 {
+                            continue;
+                        }
+                        tids.clear();
+                        entry_reader.for_each_slice(
+                            ivf_seg.start_page,
+                            ivf_seg.num_blocks,
+                            |view| {
+                                for i in 0..view.len() {
+                                    tids.push(view.tid(i));
+                                }
+                            },
+                        );
+                        // Invoke callback with no AgentVec lock held.
+                        for &tid in &tids {
+                            let is_dead = match callback {
+                                Some(cb) => {
+                                    let mut tid_data = pg_sys::ItemPointerData::default();
+                                    tid.to_item_pointer_data(&mut tid_data);
+                                    cb(&mut tid_data, callback_state)
+                                }
+                                None => false,
+                            };
+                            if is_dead {
+                                seg_dead += 1;
+                            } else {
+                                seg_live += 1;
+                            }
+                        }
+                    }
+                }
+
+                AgentVecSegmentHeader::update(
+                    &index_rel,
+                    segment.header.block_number,
+                    |header| {
+                        header.dead_entries = seg_dead;
+                    },
+                );
+                total_live += seg_live;
             }
         }
     }

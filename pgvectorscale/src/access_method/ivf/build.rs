@@ -7,7 +7,7 @@ use rand::prelude::*;
 use rand::rngs::SmallRng;
 
 use crate::access_method::build::training_budget_bytes;
-use crate::access_method::distance::DistanceType;
+use crate::access_method::distance::{preprocess_cosine, DistanceType};
 use crate::access_method::ivf::centroid::{
     kmeans_plus_plus_init, kmeans_plus_plus_init_from, lloyds_algorithm, lloyds_algorithm_from,
     training_sample_size,
@@ -76,6 +76,8 @@ fn note_effective_lists(requested: usize, found: usize) {
 struct SampleState {
     reservoir: Reservoir,
     nrows: u64,
+    distance_type: DistanceType,
+    scratch: Vec<f32>,
 }
 
 /// Report how the training sample was sized and where it lives.
@@ -122,6 +124,8 @@ struct AssignState {
     segments: Vec<Vec<IvfSegment>>,
     /// Entries a list buffers before sealing (see [`entries_per_segment`]).
     entries_per_segment: usize,
+    /// Reused buffer for Cosine normalization in `assign_callback`.
+    scratch: Vec<f32>,
 }
 
 /// Build a new IVF index (streaming two-pass version).
@@ -196,6 +200,8 @@ unsafe fn ambuild_body(
             rotation_seed,
         ),
         nrows: 0,
+        distance_type,
+        scratch: Vec::with_capacity(num_dimensions),
     };
     unsafe {
         pg_sys::IndexBuildHeapScan(
@@ -272,6 +278,7 @@ unsafe fn ambuild_body(
         list_buffers: (0..num_lists).map(|_| Vec::new()).collect(),
         segments: (0..num_lists).map(|_| Vec::new()).collect(),
         entries_per_segment: entries_per_segment(num_lists, num_bits, num_dimensions),
+        scratch: Vec::with_capacity(num_dimensions),
     };
     unsafe {
         pg_sys::IndexBuildHeapScan(
@@ -357,6 +364,8 @@ pub unsafe fn build_embedded_region(
     let mut sample_state = SampleState {
         reservoir: Reservoir::new(dim, capacity, training_budget_bytes(), rotation_seed),
         nrows: 0,
+        distance_type,
+        scratch: Vec::with_capacity(dim),
     };
     pg_sys::IndexBuildHeapScan(
         heap_rel.as_ptr(),
@@ -424,6 +433,7 @@ pub unsafe fn build_embedded_region(
         list_buffers: (0..num_lists).map(|_| Vec::new()).collect(),
         segments: (0..num_lists).map(|_| Vec::new()).collect(),
         entries_per_segment: entries_per_segment(num_lists, num_bits, dim),
+        scratch: Vec::with_capacity(dim),
     };
     pg_sys::IndexBuildHeapScan(
         heap_rel.as_ptr(),
@@ -500,7 +510,14 @@ unsafe extern "C-unwind" fn sample_callback(
     let vec_slice = unsafe { (*pg_vec_internal).to_slice() };
 
     sample_state.nrows += 1;
-    sample_state.reservoir.push(vec_slice);
+    if sample_state.distance_type == DistanceType::Cosine {
+        sample_state.scratch.clear();
+        sample_state.scratch.extend_from_slice(vec_slice);
+        preprocess_cosine(&mut sample_state.scratch);
+        sample_state.reservoir.push(&sample_state.scratch);
+    } else {
+        sample_state.reservoir.push(vec_slice);
+    }
     pg_sys::pfree(detoasted.cast());
 }
 
@@ -526,14 +543,23 @@ unsafe extern "C-unwind" fn assign_callback(
     let pg_vec_internal = detoasted.cast::<PgVectorInternal>();
     let vec_slice = unsafe { (*pg_vec_internal).to_slice() };
 
+    let values_ref: &[f32] = if assign_state.distance_type == DistanceType::Cosine {
+        assign_state.scratch.clear();
+        assign_state.scratch.extend_from_slice(vec_slice);
+        preprocess_cosine(&mut assign_state.scratch);
+        &assign_state.scratch
+    } else {
+        vec_slice
+    };
+
     let list_id = nearest_centroid(
-        vec_slice,
+        values_ref,
         &assign_state.centroids,
         assign_state.distance_type,
     ) as usize;
     let code = assign_state
         .quantizer
-        .quantize_residual(&assign_state.centroids[list_id], vec_slice);
+        .quantize_residual(&assign_state.centroids[list_id], values_ref);
     pg_sys::pfree(detoasted.cast());
     let item_ptr = ItemPointer::with_item_pointer_data(*tid);
     let entry = IvfEntry::new(item_ptr, code);

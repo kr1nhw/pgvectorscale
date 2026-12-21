@@ -646,6 +646,72 @@ unsafe fn estimate_batch_2bit_avx2(
     );
 }
 
+/// Fused InnerProduct (`-<o, q>`) lower-bound estimate for a batch of 1-bit
+/// rows read in place from the packed SoA byte stream, returning the batch
+/// minimum.
+///
+/// Unlike L2, InnerProduct omits the `+ ||r_o||^2` (`sx2`) term and does NOT
+/// clamp at `0.0` (negative inner-product distances are valid).  The caller
+/// folds the `0.5` factor into `a_ip`, `b_ip`, and `rq_margin_ip`, and passes
+/// `neg_cq = -<c, q>`.
+///
+/// # Safety
+/// `scales` and `mf` must each address `n` initialized little-endian `f32`
+/// values; `sums` and `out` must hold at least `n` elements.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn estimate_batch_ip_raw(
+    sums: &[u32],
+    scales: *const u8,
+    mf: *const u8,
+    a_ip: f32,
+    b_ip: f32,
+    neg_cq: f32,
+    rq_margin_ip: f32,
+    out: &mut [f32],
+    n: usize,
+) -> f32 {
+    let mut min = f32::INFINITY;
+    for i in 0..n {
+        let scale = f32_at(scales, i);
+        let d = a_ip * scale * sums[i] as f32 + b_ip * scale + neg_cq
+            - f32_at(mf, i) * rq_margin_ip;
+        out[i] = d;
+        if d < min {
+            min = d;
+        }
+    }
+    min
+}
+
+/// Fused InnerProduct (`-<o, q>`) lower-bound estimate for 2-bit rows from the
+/// two bit-plane sums (omits `+ sx2` and `.max(0.0)`).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn estimate_batch_ip_2bit(
+    sums0: &[u32],
+    sums1: &[u32],
+    scales: &[f32],
+    mf: &[f32],
+    a2_ip: f32,
+    b2_ip: f32,
+    neg_cq: f32,
+    rq_margin_ip: f32,
+    out: &mut [f32],
+    n: usize,
+) -> f32 {
+    let mut min = f32::INFINITY;
+    for i in 0..n {
+        let s = (2 * sums0[i] + sums1[i]) as f32;
+        let dot = s * a2_ip + b2_ip;
+        let d = dot * scales[i] + neg_cq - mf[i] * rq_margin_ip;
+        out[i] = d;
+        if d < min {
+            min = d;
+        }
+    }
+    min
+}
+
 /// Sum the quantized table for one 32-row transposed batch.
 ///
 /// `codes` is `code_len × 32` transposed bytes, `table` is the flat

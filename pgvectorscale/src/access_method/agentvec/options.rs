@@ -60,6 +60,11 @@ const DEFAULT_RABITQ_BITS: i32 = 1;
 /// IVF lists (centroids) per WARM/COLD segment (Phase 3).
 const DEFAULT_IVF_LISTS: i32 = 100;
 
+/// Maximum IVF lists per segment.  The router packs `list_id` into an 11-bit
+/// field (`0..=2047`) inside a synthetic ItemPointer offset, so exceeding this
+/// would truncate list IDs and corrupt routing.
+pub const MAX_IVF_LISTS: i32 = 2047;
+
 /// IVF lists probed per query (Phase 3).
 const DEFAULT_IVF_PROBES: i32 = 10;
 
@@ -257,8 +262,8 @@ impl TSVAgentVecOptions {
 
     /// IVF lists per WARM/COLD segment.
     pub fn get_ivf_lists(&self) -> u16 {
-        if self.ivf_lists < 1 || self.ivf_lists > 32768 {
-            panic!("ivf_lists must be between 1 and 32768");
+        if self.ivf_lists < 1 || self.ivf_lists > MAX_IVF_LISTS {
+            panic!("ivf_lists must be between 1 and {}", MAX_IVF_LISTS);
         }
         self.ivf_lists as u16
     }
@@ -330,6 +335,15 @@ static mut RELOPT_KIND_AGENTVEC: pg_sys::relopt_kind::Type = 0;
 /// (tests turn it off; `agentvec_run_maintenance()` stays available either way).
 pub static MAINTENANCE_WORKER_ENABLED: pgrx::GucSetting<bool> = pgrx::GucSetting::<bool>::new(true);
 
+/// Multiplier `z` applied to the RaBitQ probabilistic lower-bound margin
+/// (`agentvec.bound_sigma`).  Default 1.5 tightens recall@10 with negligible
+/// extra rerank I/O.
+pub static BOUND_SIGMA: pgrx::GucSetting<f64> = pgrx::GucSetting::<f64>::new(1.5);
+
+/// Override for the router HNSW `ef_search` (`0` = adaptive
+/// `(router_top_m * 8).max(64)`).
+pub static ROUTER_EF_SEARCH: pgrx::GucSetting<i32> = pgrx::GucSetting::<i32>::new(0);
+
 /// Register the `agentvec` reloptions.  Called from `_PG_init`.
 pub unsafe fn init() {
     RELOPT_KIND_AGENTVEC = pg_sys::add_reloption_kind();
@@ -395,10 +409,10 @@ pub unsafe fn init() {
     );
     add_int_reloption(
         "ivf_lists",
-        "IVF lists (centroids) per WARM/COLD segment (reserved: phase 3)",
+        "IVF lists (centroids) per WARM/COLD segment (max 2047)",
         DEFAULT_IVF_LISTS,
         1,
-        32768,
+        MAX_IVF_LISTS,
     );
     add_int_reloption(
         "ivf_probes",
@@ -455,6 +469,26 @@ pub unsafe fn init() {
         c"Run the agentvec maintenance background worker",
         c"When off, maintenance runs only through agentvec_run_maintenance().",
         &MAINTENANCE_WORKER_ENABLED,
+        pgrx::GucContext::Userset,
+        pgrx::GucFlags::default(),
+    );
+    pgrx::GucRegistry::define_float_guc(
+        c"agentvec.bound_sigma",
+        c"Sigma multiplier for the RaBitQ probabilistic lower bound",
+        c"Higher values widen the error margin to increase recall at the cost of extra rerank fetches.",
+        &BOUND_SIGMA,
+        0.0,
+        10.0,
+        pgrx::GucContext::Userset,
+        pgrx::GucFlags::default(),
+    );
+    pgrx::GucRegistry::define_int_guc(
+        c"agentvec.router_ef_search",
+        c"Override ef_search for the agentvec centroid router (0 = adaptive)",
+        c"When 0, uses max(router_top_m * 8, 64).",
+        &ROUTER_EF_SEARCH,
+        0,
+        4096,
         pgrx::GucContext::Userset,
         pgrx::GucFlags::default(),
     );

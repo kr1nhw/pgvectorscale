@@ -31,7 +31,7 @@ use crate::access_method::ivf::entry::{seal_entries, IvfEntry};
 use crate::access_method::ivf::list_directory::IvfListDirectory;
 use crate::access_method::ivf::meta_page::{IvfMetaPage, IVF_STANDALONE_BASE};
 use crate::access_method::ivf::sample::{Reservoir, VectorSource};
-use crate::access_method::ivf::segment::{IvfListHeader, IvfSegmentList};
+use crate::access_method::ivf::segment::{IvfListHeader, IvfSegment, IvfSegmentList};
 use crate::access_method::ivf::simd::find_nearest_centroids;
 use crate::access_method::quantization::rabitq::RabitqQuantizer;
 use crate::access_method::storage::StorageType;
@@ -40,6 +40,50 @@ use crate::util::ItemPointer;
 
 /// Payload format version of an immutable IVF-RaBitQ segment.
 pub const SEGMENT_FORMAT_IVF_V1: u32 = 3;
+
+/// Synthetic relation page number used to serialize concurrent consolidations
+/// on the same index via `ConditionalLockPage`.  Chosen near the top of the
+/// `BlockNumber` range so it never collides with real blocks or per-region
+/// `hnswsq` lock pages (`base` / `base + 1`).
+const CONSOLIDATE_LOCK_PAGE: pg_sys::BlockNumber = pg_sys::InvalidBlockNumber - 2;
+
+/// Maximum buffered `IvfEntry` records per list during Pass 2 before flushing
+/// an intermediate sealed `IvfSegment` to disk.
+const MAX_BUFFER_ENTRIES_PER_LIST: usize = 4096;
+
+/// RAII guard for the per-index consolidation lock (non-blocking).
+struct ConsolidateLockGuard {
+    index: pg_sys::Relation,
+}
+
+impl ConsolidateLockGuard {
+    unsafe fn try_acquire(index: &PgRelation) -> Option<Self> {
+        let acquired = pg_sys::ConditionalLockPage(
+            index.as_ptr(),
+            CONSOLIDATE_LOCK_PAGE,
+            pg_sys::ExclusiveLock as pg_sys::LOCKMODE,
+        );
+        if acquired {
+            Some(Self {
+                index: index.as_ptr(),
+            })
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for ConsolidateLockGuard {
+    fn drop(&mut self) {
+        unsafe {
+            pg_sys::UnlockPage(
+                self.index,
+                CONSOLIDATE_LOCK_PAGE,
+                pg_sys::ExclusiveLock as pg_sys::LOCKMODE,
+            );
+        }
+    }
+}
 
 /// Convert the oldest sealed HOT segment into an immutable IVF-RaBitQ
 /// segment.  Returns the number of live rows converted (0 when nothing was
@@ -51,6 +95,13 @@ fn agentvec_consolidate(index: PgRelation) -> i64 {
 }
 
 pub(super) unsafe fn consolidate_inner(index: &PgRelation) -> i64 {
+    // Serialize consolidation per index: if another backend or the maintenance
+    // worker is already consolidating this index, return 0 immediately rather
+    // than re-claiming a `Retiring` segment and duplicating its rows.
+    let Some(_consolidate_guard) = ConsolidateLockGuard::try_acquire(index) else {
+        return 0;
+    };
+
     let meta = AgentVecMetaPage::fetch(index);
     let options = TSVAgentVecOptions::from_relation(index);
 
@@ -116,12 +167,15 @@ pub(super) unsafe fn consolidate_inner(index: &PgRelation) -> i64 {
             base,
             &support,
             |tid, vector| {
-                if let Some(reader) = reader.as_ref() {
+                let values: &[f32] = if let Some(reader) = reader.as_ref() {
                     if !reader.fetch_into(tid, &mut exact_vector) {
                         return true;
                     }
-                }
-                reservoir.push(vector);
+                    &exact_vector
+                } else {
+                    vector
+                };
+                reservoir.push(values);
                 num_rows += 1;
                 true
             },
@@ -170,8 +224,18 @@ pub(super) unsafe fn consolidate_inner(index: &PgRelation) -> i64 {
 
     let quantizer = RabitqQuantizer::new(num_bits, rotation_seed, dim);
     let mut per_list: Vec<Vec<IvfEntry>> = (0..lists).map(|_| Vec::new()).collect();
-    // Pass 2: assign each live row to its nearest centroid and quantize the
-    // residual.  Same region walk, no rows held between the passes.
+    let mut per_list_segments: Vec<Vec<IvfSegment>> = (0..lists).map(|_| Vec::new()).collect();
+    let mut per_list_counts: Vec<u64> = vec![0; lists];
+    let entry_bytes =
+        std::mem::size_of::<IvfEntry>() + (dim * num_bits as usize).div_ceil(8) + 64;
+    let max_total_buffered =
+        (training_budget_bytes() / entry_bytes.max(1)).max(lists.saturating_mul(32));
+    let mut buffered_entries: usize = 0;
+
+    // Pass 2: assign each live row to its nearest centroid, quantize the
+    // residual, and flush per-list buffers to sealed `IvfSegment` runs whenever
+    // a list or the global budget fills up so memory stays bounded by
+    // `maintenance_work_mem`.
     unsafe {
         crate::access_method::hnswsq::utils::for_each_element(
             index.as_ptr(),
@@ -196,9 +260,54 @@ pub(super) unsafe fn consolidate_inner(index: &PgRelation) -> i64 {
                     ItemPointer::with_item_pointer_data(tid),
                     code,
                 ));
+                buffered_entries += 1;
+
+                if per_list[list_id].len() >= MAX_BUFFER_ENTRIES_PER_LIST {
+                    let entries = std::mem::take(&mut per_list[list_id]);
+                    let count = entries.len();
+                    per_list_segments[list_id].push(seal_entries(index, entries));
+                    per_list_counts[list_id] += count as u64;
+                    buffered_entries -= count;
+                } else if buffered_entries >= max_total_buffered {
+                    if let Some((largest_id, _)) = per_list
+                        .iter()
+                        .enumerate()
+                        .max_by_key(|(_, v)| v.len())
+                    {
+                        if !per_list[largest_id].is_empty() {
+                            let entries = std::mem::take(&mut per_list[largest_id]);
+                            let count = entries.len();
+                            per_list_segments[largest_id].push(seal_entries(index, entries));
+                            per_list_counts[largest_id] += count as u64;
+                            buffered_entries -= count;
+                        }
+                    }
+                }
                 true
             },
         );
+    }
+
+    // Flush any remaining buffered entries per list.
+    for (list_id, entries) in per_list.into_iter().enumerate() {
+        if !entries.is_empty() {
+            let count = entries.len() as u64;
+            per_list_segments[list_id].push(seal_entries(index, entries));
+            per_list_counts[list_id] += count;
+        }
+    }
+
+    let written_rows: u64 = per_list_counts.iter().sum();
+    if written_rows == 0 {
+        AgentVecMetaPage::update(index, |m| {
+            let mut directory = m.load_directory(index);
+            if let Some(seg) = directory.get_mut(source_id) {
+                seg.state = SegmentState::Retired as u8;
+            }
+            let (ptr, blocks) = directory.store(index);
+            m.set_directory(ptr, blocks);
+        });
+        return 0;
     }
 
     let (ivf_base, list_directory_pointer) = build_ivf_segment(
@@ -209,7 +318,8 @@ pub(super) unsafe fn consolidate_inner(index: &PgRelation) -> i64 {
         num_bits,
         rotation_seed,
         &centroids,
-        per_list,
+        per_list_segments,
+        per_list_counts,
     );
 
     // Publish the segment's centroids to the router Vamana graph *before*
@@ -234,7 +344,7 @@ pub(super) unsafe fn consolidate_inner(index: &PgRelation) -> i64 {
 
         let mut header =
             AgentVecSegmentHeader::new(SegmentLevel::Warm, SegmentAlgorithm::IvfRaBitQ);
-        header.num_entries = num_rows;
+        header.num_entries = written_rows;
         let header_pointer = header.store_new(index);
 
         let mut seg = AgentVecSegmentMeta::new(
@@ -252,15 +362,15 @@ pub(super) unsafe fn consolidate_inner(index: &PgRelation) -> i64 {
         );
         seg.code_root = ItemPointer::new(ivf_base, 1);
         seg.posting_root = list_directory_pointer;
-        seg.vector_count = num_rows;
-        seg.live_count = num_rows;
+        seg.vector_count = written_rows;
+        seg.live_count = written_rows;
         directory.segments.push(seg);
 
         let (ptr, blocks) = directory.store(index);
         m.set_directory(ptr, blocks);
     });
 
-    num_rows as i64
+    written_rows as i64
 }
 
 /// Write the immutable IVF payload: an `IvfMetaPage` at the relation end
@@ -276,7 +386,8 @@ unsafe fn build_ivf_segment(
     num_bits: u8,
     rotation_seed: u64,
     centroids: &[Vec<f32>],
-    per_list: Vec<Vec<IvfEntry>>,
+    per_list_segments: Vec<Vec<IvfSegment>>,
+    per_list_counts: Vec<u64>,
 ) -> (pg_sys::BlockNumber, ItemPointer) {
     let base = {
         let _ext = LockRelationForExtension::new(index);
@@ -301,13 +412,15 @@ unsafe fn build_ivf_segment(
     let centroid_pointer = centroid_page.store(index, None);
 
     let mut list_directory = IvfListDirectory::new(lists);
-    for (list_id, entries) in per_list.into_iter().enumerate() {
-        if entries.is_empty() {
+    for (list_id, (segments, count)) in per_list_segments
+        .into_iter()
+        .zip(per_list_counts.into_iter())
+        .enumerate()
+    {
+        if segments.is_empty() {
             continue;
         }
-        let count = entries.len() as u64;
-        let segment = seal_entries(index, entries);
-        let segment_list = IvfSegmentList::new(vec![segment]);
+        let segment_list = IvfSegmentList::new(segments);
         let (segment_list_pointer, segment_list_blocks) = segment_list.store(index);
         let header = IvfListHeader::new(segment_list_pointer, segment_list_blocks);
         let header_pointer = header.store_new(index);

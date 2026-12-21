@@ -824,13 +824,61 @@ impl RabitqQuantizer {
         l1_of_rotated: f32,
         rq: &RabitqQuery,
     ) -> f32 {
+        self.estimate_l2_fields_with_sigma(
+            num_bits,
+            dim,
+            packed_code,
+            sum_of_x2,
+            l1_of_rotated,
+            rq,
+            1.0,
+        )
+    }
+
+    /// Calibrated L2^2 lower bound with sigma multiplier `bound_sigma`.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn estimate_l2_fields_with_sigma(
+        &self,
+        num_bits: u8,
+        dim: u32,
+        packed_code: &[u8],
+        sum_of_x2: f32,
+        l1_of_rotated: f32,
+        rq: &RabitqQuery,
+        bound_sigma: f32,
+    ) -> f32 {
         let full_dot = dot_with_rotated_fields(num_bits, dim, packed_code, &rq.rotated, rq.sum_q);
         let res_dot = l1_of_rotated.max(1e-9);
         let scale = -2.0 * sum_of_x2 / res_dot;
         let est = full_dot * scale + sum_of_x2 + rq.sum_of_x2;
-        let margin = 2.0 * sum_of_x2.max(0.0).sqrt() * rq.sum_of_x2.max(0.0).sqrt()
+        let margin = bound_sigma * 2.0 * sum_of_x2.max(0.0).sqrt() * rq.sum_of_x2.max(0.0).sqrt()
             / (self.dim as f32).sqrt().max(1.0);
         (est - margin).max(0.0)
+    }
+
+    /// Calibrated InnerProduct (`-<o, q>`) lower bound for a residual code.
+    /// `rq` must be the rotated raw query (zero centroid), and `neg_cq = -<c, q>`.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn estimate_ip_fields_with_sigma(
+        &self,
+        num_bits: u8,
+        dim: u32,
+        packed_code: &[u8],
+        sum_of_x2: f32,
+        l1_of_rotated: f32,
+        rq: &RabitqQuery,
+        neg_cq: f32,
+        bound_sigma: f32,
+    ) -> f32 {
+        let full_dot = dot_with_rotated_fields(num_bits, dim, packed_code, &rq.rotated, rq.sum_q);
+        let res_dot = l1_of_rotated.max(1e-9);
+        let half_scale = -sum_of_x2 / res_dot;
+        let est = full_dot * half_scale + neg_cq;
+        let margin = bound_sigma * sum_of_x2.max(0.0).sqrt() * rq.sum_of_x2.max(0.0).sqrt()
+            / (self.dim as f32).sqrt().max(1.0);
+        est - margin
     }
 }
 
@@ -874,6 +922,22 @@ pub struct RabitqFastScan<'a> {
 
 impl<'a> RabitqFastScan<'a> {
     pub fn new(rq: &'a RabitqQuery, num_bits: u8, dim: usize) -> Self {
+        Self::new_with_sigma(rq, num_bits, dim, 1.0)
+    }
+
+    /// Construct a FastScan state with calibrated sigma multiplier `bound_sigma`.
+    ///
+    /// Folds the sub-Gaussian u8 LUT rounding slack (`z * sqrt(M/3) * range_scale`
+    /// for 1-bit, `z * sqrt(5M/12) * range_scale` for 2-bit) into `b_full` / `b_2bit`:
+    /// because `scale = -2*||r_o||^2/l1 <= 0`, adding `lut_err` to `full_dot`
+    /// shifts the distance bound downward with zero extra FLOPs per candidate.
+    pub fn new_with_sigma(
+        rq: &'a RabitqQuery,
+        num_bits: u8,
+        dim: usize,
+        bound_sigma: f32,
+    ) -> Self {
+        let z = bound_sigma.max(0.0);
         let (table_u8, qmin, range_scale, num_chunks) = if num_bits == 1 || num_bits == 2 {
             let f32_table = Self::build_table(&rq.rotated);
             let (q, qmin, rs) =
@@ -882,15 +946,13 @@ impl<'a> RabitqFastScan<'a> {
         } else {
             (Vec::new(), 0.0, 0.0, 0)
         };
-        // `full_dot = 2·(sum_u32·range_scale + num_chunks·qmin) − sum_rot`
-        //        = (2·range_scale)·sum + (2·num_chunks·qmin − sum_rot).
+        let m = num_chunks as f32;
+        let lut_err_1bit = z * (m / 3.0).sqrt() * range_scale;
+        let lut_err_2bit = z * (5.0 * m / 12.0).sqrt() * range_scale;
         let a_full = 2.0 * range_scale;
-        let b_full = 2.0 * num_chunks as f32 * qmin - rq.sum_q;
-        // 2-bit: dot = 2·m + e − 1.5·Σrot with m/e the two plane sums, each
-        // dequantized as sum·range_scale + num_chunks·qmin:
-        //   = (2·s0 + s1)·range_scale + 3·num_chunks·qmin − 1.5·Σrot.
+        let b_full = 2.0 * m * qmin - rq.sum_q + lut_err_1bit;
         let a_2bit = range_scale;
-        let b_2bit = 3.0 * num_chunks as f32 * qmin - 1.5 * rq.sum_q;
+        let b_2bit = 3.0 * m * qmin - 1.5 * rq.sum_q + lut_err_2bit;
         Self {
             rq,
             num_bits,
@@ -901,7 +963,7 @@ impl<'a> RabitqFastScan<'a> {
             num_chunks,
             sum_rot: rq.sum_q,
             rq_sum_of_x2: rq.sum_of_x2,
-            rq_margin: rq.sum_of_x2.max(0.0).sqrt(),
+            rq_margin: z * rq.sum_of_x2.max(0.0).sqrt(),
             a_full,
             b_full,
             a_2bit,
@@ -1064,6 +1126,75 @@ impl<'a> RabitqFastScan<'a> {
     ) -> f32 {
         let est = full_dot * scale + sum_of_x2 + self.rq_sum_of_x2;
         (est - margin_factor * self.rq_margin).max(0.0)
+    }
+
+    /// Fused InnerProduct (`-<o, q>`) lower bound for a 1-bit batch read in
+    /// place from the SoA entry stream, returning the batch minimum.
+    ///
+    /// # Safety
+    /// `scales` and `mf` must each address `n` initialized little-endian `f32`
+    /// values.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn estimate_batch_ip_raw(
+        &self,
+        sums: &[u32],
+        scales: *const u8,
+        mf: *const u8,
+        neg_cq: f32,
+        out: &mut [f32],
+        n: usize,
+    ) -> f32 {
+        crate::access_method::quantization::rabitq_fastscan::estimate_batch_ip_raw(
+            sums,
+            scales,
+            mf,
+            0.5 * self.a_full,
+            0.5 * self.b_full,
+            neg_cq,
+            0.5 * self.rq_margin,
+            out,
+            n,
+        )
+    }
+
+    /// Fused InnerProduct (`-<o, q>`) lower bound for a 2-bit batch.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn estimate_batch_ip_2bit(
+        &self,
+        sums0: &[u32],
+        sums1: &[u32],
+        scales: &[f32],
+        mf: &[f32],
+        neg_cq: f32,
+        out: &mut [f32],
+        n: usize,
+    ) -> f32 {
+        crate::access_method::quantization::rabitq_fastscan::estimate_batch_ip_2bit(
+            sums0,
+            sums1,
+            scales,
+            mf,
+            0.5 * self.a_2bit,
+            0.5 * self.b_2bit,
+            neg_cq,
+            0.5 * self.rq_margin,
+            out,
+            n,
+        )
+    }
+
+    /// Lower-bounded InnerProduct (`-<o, q>`) estimate from a full dot (4/8-bit).
+    #[inline]
+    pub fn estimate_ip_from_full_dot(
+        &self,
+        full_dot: f32,
+        scale: f32,
+        margin_factor: f32,
+        neg_cq: f32,
+    ) -> f32 {
+        0.5 * full_dot * scale + neg_cq - 0.5 * margin_factor * self.rq_margin
     }
 }
 
@@ -1765,6 +1896,182 @@ mod two_bit_debug_tests {
                 worst,
                 qa.sum_of_x2,
                 qa.l1_of_rotated
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod av01_av02_audit_gate_tests {
+    use super::*;
+    use rand::Rng;
+
+    /// AV-01 acceptance gate: calibrated z-sigma lower bound + folded u8 LUT
+    /// quantization slack must monotonically tighten downward as sigma grows
+    /// and achieve low bound-violation rate at z = 2.0 vs z = 0.0.
+    #[test]
+    fn av01_calibrated_sigma_and_lut_slack_gate() {
+        let dim = 128usize;
+        let q = RabitqQuantizer::new(1, 42, dim);
+        let mut rng = StdRng::seed_from_u64(2026);
+        let centroid: Vec<f32> = (0..dim).map(|_| rng.gen_range(-1.0f32..1.0)).collect();
+        let data: Vec<Vec<f32>> = (0..128)
+            .map(|_| (0..dim).map(|_| rng.gen_range(-2.0f32..2.0)).collect())
+            .collect();
+        let qvs: Vec<RabitqVector> = data
+            .iter()
+            .map(|v| q.quantize_residual(&centroid, v))
+            .collect();
+
+        let query: Vec<f32> = (0..dim).map(|_| rng.gen_range(-2.0f32..2.0)).collect();
+        let rq = q.rotate_query_residual(&centroid, &query);
+
+        let fs0 = RabitqFastScan::new_with_sigma(&rq, 1, q.dim(), 0.0);
+        let fs15 = RabitqFastScan::new_with_sigma(&rq, 1, q.dim(), 1.5);
+        let fs25 = RabitqFastScan::new_with_sigma(&rq, 1, q.dim(), 2.5);
+        // LUT slack is folded into b_full (>= 0 added as sigma increases).
+        assert!(fs15.b_full > fs0.b_full);
+        assert!(fs25.b_full > fs15.b_full);
+
+        let mut violations_z0 = 0usize;
+        let mut violations_z25 = 0usize;
+        for (v, qv) in data.iter().zip(qvs.iter()) {
+            let exact: f32 = v
+                .iter()
+                .zip(query.iter())
+                .map(|(a, b)| (a - b) * (a - b))
+                .sum();
+            let transposed = crate::access_method::quantization::rabitq_fastscan::transpose_1bit(
+                &qv.packed_code,
+                1,
+                fs0.code_len(),
+            );
+            let mut sums = [0u32; 32];
+            fs0.sum_batch(&transposed, &mut sums);
+            let scale = -2.0 * qv.sum_of_x2 / qv.l1_of_rotated.max(1e-9);
+            let mf = 2.0 * qv.sum_of_x2.max(0.0).sqrt() / (q.dim() as f32).sqrt().max(1.0);
+            let mut out0 = [0f32; 32];
+            let mut out15 = [0f32; 32];
+            let mut out25 = [0f32; 32];
+            fs0.estimate_batch(&sums, &[scale], &[qv.sum_of_x2], &[mf], &mut out0, 1);
+            fs15.estimate_batch(&sums, &[scale], &[qv.sum_of_x2], &[mf], &mut out15, 1);
+            fs25.estimate_batch(&sums, &[scale], &[qv.sum_of_x2], &[mf], &mut out25, 1);
+
+            assert!(
+                out25[0] <= out15[0] + 1e-5 && out15[0] <= out0[0] + 1e-5,
+                "bounds must be non-increasing in sigma: z0={} z1.5={} z2.5={}",
+                out0[0],
+                out15[0],
+                out25[0]
+            );
+            if out0[0] > exact {
+                violations_z0 += 1;
+            }
+            if out25[0] > exact {
+                violations_z25 += 1;
+            }
+        }
+        assert!(
+            violations_z25 < violations_z0 && violations_z25 <= 4,
+            "expected z=2.5 violations ({violations_z25}) << z=0.0 ({violations_z0})"
+        );
+    }
+
+    /// AV-02 acceptance gate: InnerProduct (`-<o, q>`) lower bounds must
+    /// preserve negative values (never clamped at 0) across 1-bit, 2-bit,
+    /// and 4-bit estimators.
+    #[test]
+    fn av02_inner_product_lower_bound_preserves_negative_values() {
+        let dim = 128usize;
+        let mut rng = StdRng::seed_from_u64(99);
+        let centroid: Vec<f32> = (0..dim).map(|_| rng.gen_range(0.5f32..1.5)).collect();
+        let data: Vec<f32> = (0..dim).map(|_| rng.gen_range(1.0f32..2.0)).collect();
+        let query: Vec<f32> = (0..dim).map(|_| rng.gen_range(1.0f32..2.0)).collect();
+
+        let exact_neg_ip: f32 = -data.iter().zip(query.iter()).map(|(a, b)| a * b).sum::<f32>();
+        let neg_cq: f32 = -centroid
+            .iter()
+            .zip(query.iter())
+            .map(|(a, b)| a * b)
+            .sum::<f32>();
+        assert!(exact_neg_ip < -100.0);
+
+        for num_bits in [1u8, 2u8, 4u8] {
+            let q = RabitqQuantizer::new(num_bits, 42, dim);
+            let qv = q.quantize_residual(&centroid, &data);
+            // Direct query rotation (zero centroid) for InnerProduct.
+            let rq = q.rotate_query_residual(&[], &query);
+            let fs = RabitqFastScan::new_with_sigma(&rq, num_bits, q.dim(), 2.0);
+            let scale = -2.0 * qv.sum_of_x2 / qv.l1_of_rotated.max(1e-9);
+            let mf = 2.0 * qv.sum_of_x2.max(0.0).sqrt() / (q.dim() as f32).sqrt().max(1.0);
+
+            let est = match num_bits {
+                1 => {
+                    let t = crate::access_method::quantization::rabitq_fastscan::transpose_1bit(
+                        &qv.packed_code,
+                        1,
+                        fs.code_len(),
+                    );
+                    let mut sums = [0u32; 32];
+                    fs.sum_batch(&t, &mut sums);
+                    let mut out = [0f32; 32];
+                    unsafe {
+                        fs.estimate_batch_ip_raw(
+                            &sums,
+                            scale.to_le_bytes().as_ptr(),
+                            mf.to_le_bytes().as_ptr(),
+                            neg_cq,
+                            &mut out,
+                            1,
+                        );
+                    }
+                    out[0]
+                }
+                2 => {
+                    let mut p0 = vec![0u8; dim / 8];
+                    let mut p1 = vec![0u8; dim / 8];
+                    for (bi, &b) in qv.packed_code.iter().enumerate() {
+                        for j in 0..4usize {
+                            let d = bi * 4 + j;
+                            if b & (1 << (2 * j)) != 0 {
+                                p0[d / 8] |= 1 << (d % 8);
+                            }
+                            if b & (1 << (2 * j + 1)) != 0 {
+                                p1[d / 8] |= 1 << (d % 8);
+                            }
+                        }
+                    }
+                    let t0 = crate::access_method::quantization::rabitq_fastscan::transpose_1bit(
+                        &p0,
+                        1,
+                        dim / 8,
+                    );
+                    let t1 = crate::access_method::quantization::rabitq_fastscan::transpose_1bit(
+                        &p1,
+                        1,
+                        dim / 8,
+                    );
+                    let mut s0 = [0u32; 32];
+                    let mut s1 = [0u32; 32];
+                    fs.sum_batch(&t0, &mut s0);
+                    fs.sum_batch(&t1, &mut s1);
+                    let mut out = [0f32; 32];
+                    fs.estimate_batch_ip_2bit(&s0, &s1, &[scale], &[mf], neg_cq, &mut out, 1);
+                    out[0]
+                }
+                _ => {
+                    let fd = fs.full_dot_multi(&qv.packed_code);
+                    fs.estimate_ip_from_full_dot(fd, scale, mf, neg_cq)
+                }
+            };
+
+            assert!(
+                est < -50.0,
+                "num_bits={num_bits}: IP lower bound {est} must stay negative (exact={exact_neg_ip})"
+            );
+            assert!(
+                est <= exact_neg_ip + 5.0,
+                "num_bits={num_bits}: IP lower bound {est} exceeded exact {exact_neg_ip}"
             );
         }
     }

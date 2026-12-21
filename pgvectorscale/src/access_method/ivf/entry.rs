@@ -635,6 +635,21 @@ pub fn read_active_entries(index: &PgRelation, active: &IvfActiveBuffer) -> Vec<
     out
 }
 
+/// Compute the next `smgrreadv` chunk length starting at `start_block`,
+/// capped by `remaining`, `max_burst`, and PostgreSQL's 1 GB relation segment
+/// boundary (`RELSEG_SIZE`, AV-08).  PG 18 rejects any `smgrreadv` whose
+/// block range crosses a segment boundary.
+#[inline]
+pub(crate) fn next_burst_chunk(
+    start_block: BlockNumber,
+    remaining: usize,
+    max_burst: usize,
+) -> usize {
+    let relseg = pg_sys::RELSEG_SIZE as usize;
+    let seg_rem = relseg - ((start_block as usize) % relseg);
+    remaining.min(max_burst).min(seg_rem)
+}
+
 /// Reader for IVF entry pages.
 ///
 /// Owns the burst buffer: a scan reads thousands of segments, so the buffer is
@@ -722,7 +737,7 @@ impl<'a> IvfEntryReader<'a> {
 
             let mut off = 0usize;
             while off < n {
-                let chunk = (n - off).min(max_burst);
+                let chunk = next_burst_chunk(start_page + off as BlockNumber, n - off, max_burst);
                 let mut ptrs: Vec<*mut std::os::raw::c_void> = (0..chunk)
                     .map(|i| base.add((off + i) * blksz) as *mut std::os::raw::c_void)
                     .collect();
@@ -1051,5 +1066,39 @@ mod f32_region_alignment_tests {
                 }
             }
         }
+    }
+
+    /// AV-08 acceptance gate: `next_burst_chunk` must never cross a
+    /// `RELSEG_SIZE` (1 GiB) relation segment boundary.
+    #[test]
+    fn av08_next_burst_chunk_respects_relseg_boundary() {
+        let relseg = pg_sys::RELSEG_SIZE;
+        // Crossing first segment boundary: starts 5 blocks before RELSEG_SIZE.
+        assert_eq!(next_burst_chunk(relseg - 5, 32, 1024), 5);
+        assert_eq!(next_burst_chunk(relseg - 5, 3, 1024), 3);
+        // Exactly at the last block of segment 0.
+        assert_eq!(next_burst_chunk(relseg - 1, 100, 32), 1);
+        // Starting at the first block of segment 1: full burst allowed.
+        assert_eq!(next_burst_chunk(relseg, 100, 32), 32);
+        // Simulate a multi-segment burst loop and verify no chunk crosses a boundary.
+        let start = relseg - 7;
+        let total = 80usize;
+        let mut off = 0usize;
+        let mut chunks = Vec::new();
+        while off < total {
+            let blk = start + off as BlockNumber;
+            let c = next_burst_chunk(blk, total - off, 32);
+            assert!(c > 0);
+            assert_eq!(
+                blk / relseg,
+                (blk + c as BlockNumber - 1) / relseg,
+                "chunk [{blk}, {}) crossed RELSEG_SIZE",
+                blk + c as BlockNumber
+            );
+            chunks.push(c);
+            off += c;
+        }
+        assert_eq!(off, total);
+        assert_eq!(chunks[0], 7);
     }
 }

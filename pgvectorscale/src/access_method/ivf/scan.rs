@@ -106,13 +106,29 @@ pub unsafe fn for_each_candidate(
     list_directory: &IvfListDirectory,
     query: &[f32],
     nearest: &[usize],
+    bound_sigma: f32,
     mut push: impl FnMut(f32, ItemPointer) -> bool,
 ) {
     let num_bits = meta.get_bq_num_bits_per_dimension();
     let rotation_seed = meta.get_rotation_seed();
+    let distance_type = meta.get_distance_type();
     let quantizer =
         RabitqQuantizer::new(num_bits, rotation_seed, meta.get_num_dimensions() as usize);
     let mut reader = IvfEntryReader::new(index);
+    // For InnerProduct, the query is rotated once directly (no centroid
+    // subtraction), so the rotated query and FastScan LUT are shared across
+    // every probed list.
+    let ip_rq = (distance_type == DistanceType::InnerProduct)
+        .then(|| quantizer.rotate_query_residual(&[], query));
+    let ip_fastscan = ip_rq
+        .as_ref()
+        .map(|rq| RabitqFastScan::new_with_sigma(rq, num_bits, quantizer.dim(), bound_sigma));
+    // Cosine on unit vectors satisfies `1 - cos(o, q) = 0.5 * ||o - q||^2`.
+    let metric_scale: f32 = if distance_type == DistanceType::Cosine {
+        0.5
+    } else {
+        1.0
+    };
     // Upper bound on the distance the sink still accepts: `INFINITY` until the
     // sink rejects something (a candidate at `d` proves every `d' >= d` is
     // rejected too, and the bound only tightens).  Batches whose best entry is
@@ -131,8 +147,22 @@ pub unsafe fn for_each_candidate(
                 continue;
             }
             let centroid = &centroid_page.centroids[list_id as usize];
-            let rq = quantizer.rotate_query_residual(centroid, query);
-            let fastscan = RabitqFastScan::new(&rq, num_bits, quantizer.dim());
+            let neg_cq: f32 = if distance_type == DistanceType::InnerProduct {
+                -centroid
+                    .iter()
+                    .zip(query.iter())
+                    .map(|(a, b)| a * b)
+                    .sum::<f32>()
+            } else {
+                0.0
+            };
+            let list_rq = (distance_type != DistanceType::InnerProduct)
+                .then(|| quantizer.rotate_query_residual(centroid, query));
+            let list_fastscan = list_rq.as_ref().map(|rq| {
+                RabitqFastScan::new_with_sigma(rq, num_bits, quantizer.dim(), bound_sigma)
+            });
+            let rq = ip_rq.as_ref().or(list_rq.as_ref()).unwrap();
+            let fastscan = ip_fastscan.as_ref().or(list_fastscan.as_ref()).unwrap();
             for segment in &segment_list.segments {
                 if segment.start_page == pg_sys::InvalidBlockNumber || segment.num_blocks == 0 {
                     continue;
@@ -147,29 +177,37 @@ pub unsafe fn for_each_candidate(
                             fastscan.sum_batch(view.code_batch(batch), &mut sums);
                             let base = batch * 32;
                             let count = (view.len() - base).min(32);
-                            // The per-entry f32 metadata is read in place
-                            // from the SoA stream: the packed regions are not
-                            // 4-byte aligned, so the kernel uses unaligned
-                            // loads instead of staging stack copies.  It also
-                            // returns the batch minimum, which skips the whole
-                            // batch when even its best entry cannot enter the
-                            // bound.
-                            let min = unsafe {
-                                fastscan.estimate_batch_raw(
-                                    &sums[..count],
-                                    view.scales_ptr(base),
-                                    view.sums_ptr(base),
-                                    view.margin_factors_ptr(base),
-                                    &mut dists[..count],
-                                    count,
-                                )
+                            let min = if distance_type == DistanceType::InnerProduct {
+                                unsafe {
+                                    fastscan.estimate_batch_ip_raw(
+                                        &sums[..count],
+                                        view.scales_ptr(base),
+                                        view.margin_factors_ptr(base),
+                                        neg_cq,
+                                        &mut dists[..count],
+                                        count,
+                                    )
+                                }
+                            } else {
+                                metric_scale
+                                    * unsafe {
+                                        fastscan.estimate_batch_raw(
+                                            &sums[..count],
+                                            view.scales_ptr(base),
+                                            view.sums_ptr(base),
+                                            view.margin_factors_ptr(base),
+                                            &mut dists[..count],
+                                            count,
+                                        )
+                                    }
                             };
                             if min >= worst {
                                 continue;
                             }
                             for r in 0..count {
-                                if !push(dists[r], view.tid(base + r)) {
-                                    worst = worst.min(dists[r]);
+                                let d = dists[r] * metric_scale;
+                                if !push(d, view.tid(base + r)) {
+                                    worst = worst.min(d);
                                 }
                             }
                         }
@@ -185,32 +223,45 @@ pub unsafe fn for_each_candidate(
                             fastscan.sum_batch(view.code_batch_plane1(batch), &mut sums1);
                             let base = batch * 32;
                             let count = (view.len() - base).min(32);
-                            // See the 1-bit branch: the packed f32 regions
-                            // are not alignment-safe to alias, so copy.
                             let mut scales = [0f32; 32];
-                            let mut sx2s = [0f32; 32];
                             let mut mfs = [0f32; 32];
                             view.copy_scales(base, &mut scales[..count]);
-                            view.copy_sums(base, &mut sx2s[..count]);
                             view.copy_margin_factors(base, &mut mfs[..count]);
-                            fastscan.estimate_batch_2bit(
-                                &sums0[..count],
-                                &sums1[..count],
-                                &scales[..count],
-                                &sx2s[..count],
-                                &mfs[..count],
-                                &mut dists[..count],
-                                count,
-                            );
-                            // Same batch skip as the 1-bit path; the minimum
-                            // comes from the (already SIMD) distance batch.
-                            let min = dists[..count].iter().copied().fold(f32::INFINITY, f32::min);
+                            let min = if distance_type == DistanceType::InnerProduct {
+                                fastscan.estimate_batch_ip_2bit(
+                                    &sums0[..count],
+                                    &sums1[..count],
+                                    &scales[..count],
+                                    &mfs[..count],
+                                    neg_cq,
+                                    &mut dists[..count],
+                                    count,
+                                )
+                            } else {
+                                let mut sx2s = [0f32; 32];
+                                view.copy_sums(base, &mut sx2s[..count]);
+                                fastscan.estimate_batch_2bit(
+                                    &sums0[..count],
+                                    &sums1[..count],
+                                    &scales[..count],
+                                    &sx2s[..count],
+                                    &mfs[..count],
+                                    &mut dists[..count],
+                                    count,
+                                );
+                                metric_scale
+                                    * dists[..count]
+                                        .iter()
+                                        .copied()
+                                        .fold(f32::INFINITY, f32::min)
+                            };
                             if min >= worst {
                                 continue;
                             }
                             for r in 0..count {
-                                if !push(dists[r], view.tid(base + r)) {
-                                    worst = worst.min(dists[r]);
+                                let d = dists[r] * metric_scale;
+                                if !push(d, view.tid(base + r)) {
+                                    worst = worst.min(d);
                                 }
                             }
                         }
@@ -218,12 +269,22 @@ pub unsafe fn for_each_candidate(
                         // 4/8-bit: SIMD ex-dot per entry (row-major).
                         for i in 0..view.len() {
                             let full_dot = fastscan.full_dot_multi(view.code(i));
-                            let d = fastscan.estimate_from_full_dot(
-                                full_dot,
-                                view.sum_of_x2(i),
-                                view.scale(i),
-                                view.margin_factor(i),
-                            );
+                            let d = if distance_type == DistanceType::InnerProduct {
+                                fastscan.estimate_ip_from_full_dot(
+                                    full_dot,
+                                    view.scale(i),
+                                    view.margin_factor(i),
+                                    neg_cq,
+                                )
+                            } else {
+                                metric_scale
+                                    * fastscan.estimate_from_full_dot(
+                                        full_dot,
+                                        view.sum_of_x2(i),
+                                        view.scale(i),
+                                        view.margin_factor(i),
+                                    )
+                            };
                             if !push(d, view.tid(i)) {
                                 worst = worst.min(d);
                             }
@@ -239,14 +300,29 @@ pub unsafe fn for_each_candidate(
             if let Some(active) = header.active.as_ref() {
                 let entries = crate::access_method::ivf::entry::read_active_entries(index, active);
                 for e in &entries {
-                    let d = quantizer.estimate_l2_fields(
-                        e.code.num_bits,
-                        e.code.dim,
-                        &e.code.packed_code,
-                        e.code.sum_of_x2,
-                        e.code.l1_of_rotated,
-                        &rq,
-                    );
+                    let d = if distance_type == DistanceType::InnerProduct {
+                        quantizer.estimate_ip_fields_with_sigma(
+                            e.code.num_bits,
+                            e.code.dim,
+                            &e.code.packed_code,
+                            e.code.sum_of_x2,
+                            e.code.l1_of_rotated,
+                            rq,
+                            neg_cq,
+                            bound_sigma,
+                        )
+                    } else {
+                        metric_scale
+                            * quantizer.estimate_l2_fields_with_sigma(
+                                e.code.num_bits,
+                                e.code.dim,
+                                &e.code.packed_code,
+                                e.code.sum_of_x2,
+                                e.code.l1_of_rotated,
+                                rq,
+                                bound_sigma,
+                            )
+                    };
                     if !push(d, e.heap_tid) {
                         worst = worst.min(d);
                     }
@@ -359,6 +435,7 @@ pub unsafe extern "C-unwind" fn amgettuple(
             &list_directory,
             &scan_state.query,
             &nearest,
+            1.5,
             |dist, tid| {
                 let candidate = DistTid { dist, tid };
                 if heap.len() < top_k {

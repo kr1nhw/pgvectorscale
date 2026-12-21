@@ -83,8 +83,26 @@ impl AgentVecMetaPage {
         num_dimensions: u32,
         distance_type: DistanceType,
     ) -> AgentVecMetaPage {
+        let meta = Self::new_empty(num_dimensions, distance_type);
+        meta.store(index, true);
+        meta
+    }
+
+    /// Create and WAL-log an empty meta page on `INIT_FORKNUM` block 0 for
+    /// `ambuildempty` (unlogged index crash recovery, AV-10).
+    pub unsafe fn create_init_fork(
+        index: &PgRelation,
+        num_dimensions: u32,
+        distance_type: DistanceType,
+    ) {
+        let meta = Self::new_empty(num_dimensions, distance_type);
+        let bytes = meta.serialize_to_vec();
+        page::write_init_fork_single_item_page(index, PageType::AgentVecMeta, &bytes);
+    }
+
+    unsafe fn new_empty(num_dimensions: u32, distance_type: DistanceType) -> AgentVecMetaPage {
         let version = Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
-        let meta = AgentVecMetaPage {
+        AgentVecMetaPage {
             magic_number: AGENTVEC_MAGIC_NUMBER,
             version: AGENTVEC_FORMAT_VERSION,
             extension_version_when_built: version.to_string(),
@@ -99,9 +117,7 @@ impl AgentVecMetaPage {
             generation: 0,
             num_tuples: 0,
             last_maintenance_at: pg_sys::GetCurrentTimestamp(),
-        };
-        meta.store(index, true);
-        meta
+        }
     }
 
     /// Write the meta page.  `first_time` writes a fresh page at block 0;

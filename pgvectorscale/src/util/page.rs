@@ -356,6 +356,46 @@ pub unsafe fn write_single_item_page_locked(
     pg_sys::GenericXLogFinish(state);
 }
 
+/// Write block 0 of `INIT_FORKNUM` with a single item (used by `ambuildempty`
+/// for unlogged indexes so crash recovery restores a valid empty index image).
+///
+/// Uses `log_newpage_buffer` rather than `GenericXLog` because `GenericXLog`
+/// skips WAL emission for `RELPERSISTENCE_UNLOGGED` relations, whereas
+/// PostgreSQL requires `INIT_FORKNUM` to be WAL-logged so crash recovery can
+/// copy it over `MAIN_FORKNUM`.
+pub unsafe fn write_init_fork_single_item_page(
+    index: &PgRelation,
+    page_type: PageType,
+    bytes: &[u8],
+) {
+    let buf = pg_sys::ReadBufferExtended(
+        index.as_ptr(),
+        pg_sys::ForkNumber::INIT_FORKNUM,
+        pg_sys::InvalidBlockNumber,
+        ReadBufferMode::RBM_NORMAL,
+        std::ptr::null_mut(),
+    );
+    pg_sys::LockBuffer(buf, pg_sys::BUFFER_LOCK_EXCLUSIVE as i32);
+    let page = pg_sys::BufferGetPage(buf);
+    pg_sys::PageInit(
+        page,
+        pg_sys::BLCKSZ as usize,
+        std::mem::size_of::<TsvPageOpaqueData>(),
+    );
+    *TsvPageOpaqueData::with_page(page) = TsvPageOpaqueData::new(page_type);
+    let off = pg_sys::PageAddItemExtended(
+        page,
+        bytes.as_ptr() as _,
+        bytes.len(),
+        pg_sys::InvalidOffsetNumber,
+        0,
+    );
+    assert!(off != pg_sys::InvalidOffsetNumber);
+    pg_sys::MarkBufferDirty(buf);
+    pg_sys::log_newpage_buffer(buf, true);
+    pg_sys::UnlockReleaseBuffer(buf);
+}
+
 impl Deref for WritablePage<'_> {
     type Target = Page;
     fn deref(&self) -> &Self::Target {

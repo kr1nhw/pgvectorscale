@@ -35,6 +35,15 @@ use pgrx::pg_sys;
 /// Must be called while building `index` (an index build's exclusive lock is
 /// held), and `build` must not itself call any of these hooks.
 pub unsafe fn with_unlogged_build<T>(index: pg_sys::Relation, build: impl FnOnce() -> T) -> T {
+    // Only permanent relations may WAL-log MAIN_FORKNUM. Logging MAIN_FORKNUM
+    // for an UNLOGGED index causes crash recovery redo to recreate the main
+    // fork before ResetUnloggedRelations(UNLOGGED_RELATION_INIT) copies
+    // INIT_FORKNUM over it, failing startup with "File exists" (AV-10).
+    if (*(*index).rd_rel).relpersistence != pg_sys::RELPERSISTENCE_PERMANENT as std::os::raw::c_char
+    {
+        return build();
+    }
+
     let smgr = pg_sys::RelationGetSmgr(index);
     let forknum = pg_sys::ForkNumber::MAIN_FORKNUM;
 
