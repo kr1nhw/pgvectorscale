@@ -233,3 +233,56 @@ throttled by the 250 m CPU quota.
 Reproduction: `bash /data/lab/run_av_gate.sh` (recall sweep) then
 `bash /data/lab/run_av_gate_lat.sh` (latency at the gate); tables in
 `/data/lab/experiments/av/gate-table.txt`, raw JSONL in the `*-gate.log` cells.
+
+---
+
+# 9. Why does the p50/p95 gap open up as clients grow at 1 CU?
+
+Measured directly on the 1 M index at the gate operating point (`ivf_probes = 64`), warm
+state, identical queries, 1 client vs 8 concurrent clients, 1 CU vs 4 CU. Counters come
+from the pod's own cgroup v1 files (`cpuacct.stat` ticks → CPU ms, `cpu.stat`
+`nr_periods` / `nr_throttled` / `throttled_time`) and per-query wall time from inside one
+backend.
+
+| shape | clients | p50 | p95 | CPU per query | periods | throttled periods | throttled_time |
+|---|---|---|---|---|---|---|---|
+| 1 CU (`quota 100000 / period 100000`) | 1 | 26.2 ms | 30.9 ms | **27.7 ms** | 10 | 1 | 1 ms |
+| 1 CU | 8 | **200.4 ms** | **296.0 ms** | **27.5 ms** | 67 | **65 (97 %)** | **38 888 ms** |
+| 4 CU (`quota 400000 / period 100000`) | 1 | 22.1 ms | 28.3 ms | 23.7 ms | 8 | 0 | 0 ms |
+| 4 CU | 8 | 39.6 ms | 77.7 ms | 25.8 ms | 18 | 15 | 5 301 ms |
+
+## The mechanism
+
+1. **The query costs ~26–28 ms of CPU, whatever shape it runs on.** 64 lists × ~1 000
+   RaBitQ entries to scan, 100 exact reranks, 100 heap fetches. CPU per query is
+   *identical* at 1 CU and 4 CU (27.5 vs 25.8 ms at 8 clients) — the work does not change,
+   only how much of it can run at once.
+2. **A 1 CU pod is exactly one core, with no burst headroom** (`requests = limits`,
+   `cfs_quota_us = 100000`, `cfs_period_us = 100000`). C clients that each need ~27 ms
+   need C cores to keep latency flat, so
+   `p50 ≈ clients × cpu_per_query / cores`:
+   * 8 × 27 ms / 1 core = **208 ms** predicted — measured **200.4 ms**;
+   * 8 × 26 ms / 4 cores = 52 ms predicted — measured 39.6 ms;
+   * 1 client: 26 ms predicted — measured 26.2 ms.
+3. **The CFS quota turns queueing into stalls.** When a period's 100 ms of CPU is used
+   up, the *whole cgroup* is frozen until the next period: 65 of 67 periods were
+   throttled at 1 CU (throttled_time 38.9 s of task-time over a ~6.6 s run). A query that
+   is in flight when the freeze hits waits up to a full period, which is why the tail
+   degrades faster than the median — p95 296 ms at 1 CU against 78 ms at 4 CU for the
+   same work. At 4 CU the quota still throttles (15 of 18 periods) but each freeze lands
+   on 4× less per-query queueing.
+4. **It is not a cache or index effect.** A cold-page control (20 fresh query vectors,
+   same code path) gave the same single-client latency at every shape — 275 ms (1 CU),
+   286 ms (4 CU), 257 ms (8 CU) — so the cache-size difference between shapes (LFC =
+   half the pod memory) does not explain the concurrency gap; the CPU quota does.
+
+## What this means operationally
+
+* **1 CU supports ~1 concurrent gate-quality query.** Its throughput is ~36–40 QPS at
+  the gate point (one core / 27 ms), so any client count above ~1 just queues: 4
+  clients → ~100 ms p50, 8 clients → ~200 ms p50 with a ~300 ms tail.
+* **4 CU is the first shape that serves 8 clients without a queue** (39.6 ms p50), and 8
+  CU does not improve on it (the limit is the work per query, not cores).
+* To keep 1 CU responsive under concurrency the work per query has to come down —
+  fewer probes (but that is the recall gate), more lists (probe fraction), or faster
+  list scanning. Concurrency limits per pod are the other lever.
