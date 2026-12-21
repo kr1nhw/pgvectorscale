@@ -1,55 +1,59 @@
 //! Phase 4: the AgentVec maintenance worker.
 //!
 //! One dynamic background worker per database that contains `agentvec`
-//! indexes.  It is launched on demand from `ambuild` (the guard checks
-//! `pg_stat_activity` so repeated DDL does not stack workers), connects to
-//! its database via `bgw_extra`, and loops:
-//!
-//! ```text
-//! pass: for each agentvec index, convert sealed HOT segments (bounded by
-//!       migration_batch_rows, one index at a time, committed per index)
-//!   -> sleep for the indexes' minimum maintenance_interval
-//! ```
-//!
-//! The worker never exits on its own (an empty pass just sleeps again) and
-//! is registered with `bgw_restart_time = -1` (no postmaster restart): a
-//! crash is recovered by the next `ambuild` launch.  `SIGTERM` stops it
-//! cleanly.  Under compute environments without dynamic background workers
-//! (Neon), the launch fails silently and maintenance runs through the
-//! synchronous `agentvec_run_maintenance()` SQL function instead.
+//! indexes.  It is launched on demand from `ambuild` and whenever a live DML
+//! insert seals a HOT segment (`AV-26`), using a session-level PostgreSQL
+//! advisory lock `(0x4156_574B, MyDatabaseId)` held for the worker's lifetime
+//! so liveness probes from `aminsert` are O(1) and completely SPI-free.
+
+use std::cell::Cell;
+use std::ffi::CStr;
+use std::time::Duration;
 
 use pgrx::bgworkers::{
     BackgroundWorker, BackgroundWorkerBuilder, BgWorkerStartTime, SignalWakeFlags,
 };
 use pgrx::*;
-use std::ffi::CStr;
-use std::time::Duration;
 
 /// `pg_stat_activity.backend_type` of the worker.
 pub const WORKER_TYPE: &str = "agentvec maintenance worker";
+
+/// Minimum cooldown (µs) between dynamic worker launch attempts on one backend.
+const LAUNCH_COOLDOWN_US: i64 = 2_000_000;
+
+thread_local! {
+    static LAST_LAUNCH_ATTEMPT_US: Cell<i64> = const { Cell::new(0) };
+}
+
+#[inline]
+fn worker_advisory_key(db_oid: pg_sys::Oid) -> i64 {
+    (0x4156_574B_i64 << 32) | (u32::from(db_oid) as i64)
+}
 
 /// The exported entry point the postmaster loads from the extension library.
 #[pg_guard]
 #[unsafe(no_mangle)]
 pub extern "C-unwind" fn agentvec_maintenance_worker_main(_arg: pg_sys::Datum) {
     BackgroundWorker::attach_signal_handlers(SignalWakeFlags::SIGHUP | SignalWakeFlags::SIGTERM);
-    // Connect to the database named in bgw_extra explicitly (the
-    // BGWORKER_BACKEND_DATABASE_CONNECTION auto-connect did not reliably
-    // happen for this dynamically registered worker on PG18).
     BackgroundWorker::connect_worker_to_spi(Some(BackgroundWorker::get_extra()), None);
-    let first_interval = BackgroundWorker::transaction(|| pass_interval_ms());
 
-    // Sleep one full interval before the first pass: maintenance is
-    // background work and must never race a still-running bulk load.  It
-    // also keeps the worker out of the pg_test windows (the suite runs with
-    // agentvec.maintenance_worker = off anyway).
+    // Hold a session-level advisory lock for our entire lifetime (`AV-26`):
+    // prevents duplicate workers when two backends launch concurrently, is
+    // automatically released by PostgreSQL on worker exit/crash, and lets
+    // foreground `aminsert` probe liveness in O(1) without SPI.
+    let acquired = BackgroundWorker::transaction(|| unsafe {
+        let key = worker_advisory_key(pg_sys::MyDatabaseId);
+        pgrx::direct_function_call::<bool>(pg_sys::pg_try_advisory_lock_int8, &[key.into_datum()])
+            .unwrap_or(false)
+    });
+    if !acquired {
+        return;
+    }
+
+    let first_interval = BackgroundWorker::transaction(|| pass_interval_ms());
     BackgroundWorker::wait_latch(Some(Duration::from_millis(first_interval)));
 
-    // NB: pgrx 0.16's BackgroundWorker::worker_continue() is a no-op
-    // constant, so the exit condition is the signal flags themselves.
     loop {
-        // SPI work runs inside a worker transaction (the canonical pgrx
-        // pattern): a started transaction + pushed snapshot around the pass.
         let converted = BackgroundWorker::transaction(|| maintenance_pass());
         if converted > 0 {
             pgrx::log!(
@@ -58,10 +62,6 @@ pub extern "C-unwind" fn agentvec_maintenance_worker_main(_arg: pg_sys::Datum) {
             );
         }
 
-        // Sleep in one-second slices: the postmaster waits for this worker during
-        // shutdown, so honouring the request immediately matters more than a
-        // single long `wait_latch` (a full `maintenance_interval` of delay made
-        // `pg_ctl stop` look hung).
         let interval_ms = BackgroundWorker::transaction(|| pass_interval_ms()).max(0) as u64;
         let mut slept = 0u64;
         while slept < interval_ms {
@@ -80,65 +80,98 @@ pub extern "C-unwind" fn agentvec_maintenance_worker_main(_arg: pg_sys::Datum) {
     pgrx::log!("agentvec maintenance worker exiting");
 }
 
-/// Longest single sleep between shutdown checks.
 const SLEEP_SLICE_MS: u64 = 1_000;
 
-/// Whether the postmaster asked this worker to stop.
 fn exit_requested() -> bool {
     BackgroundWorker::sigterm_received()
         || BackgroundWorker::sigint_received()
         || unsafe { pg_sys::ShutdownRequestPending != 0 }
 }
 
-/// Launch the maintenance worker for the current database unless one is
-/// already running.  Failures (e.g. no dynamic workers, like Neon compute)
-/// are logged and ignored: the synchronous SQL entry point remains
-/// available.
-pub fn launch_worker_for_current_database() {
+/// SPI-free, rate-limited worker launch check safe to call directly from
+/// foreground `aminsert` (`seal_hot_and_open_new`, `AV-26`) as well as
+/// `ambuild`.
+pub fn maybe_launch_worker_nonblocking() {
     if !super::options::MAINTENANCE_WORKER_ENABLED.get() {
         return;
     }
-    // Cheap liveness guard through pg_stat_activity (the worker's backend
-    // type is its bgw_type).
-    let running = Spi::get_one::<bool>(
-        "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE backend_type = 'agentvec maintenance worker' AND datname = current_database())",
-    );
-    if let Ok(Some(true)) = running {
-        return;
-    }
+    unsafe {
+        let now = pg_sys::GetCurrentTimestamp();
+        let throttled = LAST_LAUNCH_ATTEMPT_US.with(|c| {
+            let prev = c.get();
+            if prev != 0 && (now - prev) < LAUNCH_COOLDOWN_US {
+                true
+            } else {
+                c.set(now);
+                false
+            }
+        });
+        if throttled {
+            return;
+        }
 
-    let dbname = unsafe { CStr::from_ptr(pg_sys::get_database_name(pg_sys::MyDatabaseId)) }
-        .to_str()
-        .unwrap_or_default()
-        .to_string();
-    if dbname.is_empty() {
-        return;
-    }
-
-    let result = BackgroundWorkerBuilder::new("agentvec maintenance worker")
-        .set_type(WORKER_TYPE)
-        .set_function("agentvec_maintenance_worker_main")
-        .set_library(concat!(
-            env!("CARGO_PKG_NAME"),
-            "-",
-            env!("CARGO_PKG_VERSION")
-        ))
-        .set_extra(&dbname)
-        .enable_spi_access()
-        .set_start_time(BgWorkerStartTime::ConsistentState)
-        .set_restart_time(None) // no postmaster restart loop; ambuild relaunches
-        .load_dynamic();
-    if result.is_err() {
-        pgrx::log!(
-            "agentvec: could not start the maintenance worker (dynamic background workers unavailable?): maintenance stays manual via agentvec_run_maintenance()"
+        if pg_sys::MyDatabaseId == pg_sys::InvalidOid {
+            return;
+        }
+        let key = worker_advisory_key(pg_sys::MyDatabaseId);
+        let worker_absent = pgrx::direct_function_call::<bool>(
+            pg_sys::pg_try_advisory_lock_int8,
+            &[key.into_datum()],
+        )
+        .unwrap_or(false);
+        if !worker_absent {
+            // The worker currently holds the session lock -> already running.
+            return;
+        }
+        // Immediately release our probe lock before registering the worker.
+        let _ = pgrx::direct_function_call::<bool>(
+            pg_sys::pg_advisory_unlock_int8,
+            &[key.into_datum()],
         );
+
+        let db_ptr = pg_sys::get_database_name(pg_sys::MyDatabaseId);
+        if db_ptr.is_null() {
+            return;
+        }
+        let dbname = CStr::from_ptr(db_ptr)
+            .to_str()
+            .unwrap_or_default()
+            .to_string();
+        if !dbname.is_empty() {
+            pg_sys::pfree(db_ptr.cast());
+        } else {
+            pg_sys::pfree(db_ptr.cast());
+            return;
+        }
+
+        let result = BackgroundWorkerBuilder::new("agentvec maintenance worker")
+            .set_type(WORKER_TYPE)
+            .set_function("agentvec_maintenance_worker_main")
+            .set_library(concat!(
+                env!("CARGO_PKG_NAME"),
+                "-",
+                env!("CARGO_PKG_VERSION")
+            ))
+            .set_extra(&dbname)
+            .enable_spi_access()
+            .set_start_time(BgWorkerStartTime::ConsistentState)
+            .set_restart_time(None)
+            .load_dynamic();
+        if result.is_err() {
+            pgrx::log!(
+                "agentvec: could not start the maintenance worker (dynamic background workers unavailable?): maintenance stays manual via agentvec_run_maintenance()"
+            );
+        }
     }
 }
 
-/// One maintenance pass: every agentvec index of this database gets
-/// `agentvec_maybe_maintain` (the per-index schedule gate).  Each index runs in
-/// its own subtransaction, so a failure is rolled back for that index only and
-/// the pass carries on.  Returns the number of rows converted.
+/// Launch the maintenance worker for the current database unless one is
+/// already running.
+pub fn launch_worker_for_current_database() {
+    LAST_LAUNCH_ATTEMPT_US.with(|c| c.set(0));
+    maybe_launch_worker_nonblocking();
+}
+
 pub(super) fn maintenance_pass() -> i64 {
     let indexes = list_indexes();
     let mut converted_total: i64 = 0;
@@ -148,40 +181,19 @@ pub(super) fn maintenance_pass() -> i64 {
     converted_total
 }
 
-/// The worker's per-index step, isolated in a subtransaction.
-///
-/// A failing step (`agentvec_maybe_maintain` raises) must not take anything
-/// else down with it.  `Spi::get_one` reports only SPI-level failures as `Err`;
-/// a failing SQL statement raises a Postgres ERROR, which aborts the enclosing
-/// transaction — every later statement in the pass would then fail with
-/// "current transaction is aborted" — and, with no outer error handler in a
-/// background worker, would turn into a FATAL that terminates the worker
-/// process (which is registered without a restart).  Catching the error and
-/// rolling the subtransaction back keeps the pass and the worker alive; the
-/// failure is logged for this index only.  The index's maintenance schedule is
-/// not advanced, so the next pass retries it.
-///
-/// Returns `None` when the index's step failed.
 pub(super) fn maintain_one_index(oid: pg_sys::Oid) -> Option<i64> {
     unsafe {
         let saved_ctx = pg_sys::CurrentMemoryContext;
         let saved_owner = pg_sys::CurrentResourceOwner;
         pg_sys::BeginInternalSubTransaction(std::ptr::null());
-        // Stay in the caller's memory context: the subtransaction's own context
-        // is destroyed with it (the PL/pgSQL exception-block pattern).
         pg_sys::CurrentMemoryContext = saved_ctx;
 
-        // `Ok(Ok(n))` is a successful step, `Ok(Err(spi))` an SPI-level failure
-        // (the transaction stays usable), `Err(())` the caught Postgres error
-        // the handler above has already logged and rolled back.
         let outcome: Result<Result<Option<i64>, spi::Error>, ()> = PgTryBuilder::new(|| {
             Ok(Spi::get_one::<i64>(&format!(
                 "SELECT agentvec_maybe_maintain({oid}::regclass)"
             )))
         })
         .catch_others(|caught| {
-            // The error left the subtransaction aborted, and may have left the
-            // current memory context inside it: switch out before rolling back.
             pg_sys::CurrentMemoryContext = saved_ctx;
             pg_sys::RollbackAndReleaseCurrentSubTransaction();
             pg_sys::CurrentMemoryContext = saved_ctx;
@@ -197,12 +209,9 @@ pub(super) fn maintain_one_index(oid: pg_sys::Oid) -> Option<i64> {
         let converted = match outcome {
             Ok(Ok(n)) => n.unwrap_or(0),
             Ok(Err(err)) => {
-                // SPI-level failure: the transaction is still usable, so the
-                // rest of the pass can proceed.
                 pgrx::log!("agentvec maintenance: index {oid} failed: {err}");
                 0
             }
-            // Already logged and rolled back by the handler.
             Err(()) => return None,
         };
 
@@ -213,8 +222,6 @@ pub(super) fn maintain_one_index(oid: pg_sys::Oid) -> Option<i64> {
     }
 }
 
-/// The message of a caught error.  pgrx copies the error data into Rust memory
-/// when it catches, so reading it after the rollback is safe.
 fn caught_message(caught: &pg_sys::panic::CaughtError) -> String {
     match caught {
         pg_sys::panic::CaughtError::PostgresError(report)
@@ -223,7 +230,6 @@ fn caught_message(caught: &pg_sys::panic::CaughtError) -> String {
     }
 }
 
-/// The oids of every agentvec index of this database.
 fn list_indexes() -> Vec<pg_sys::Oid> {
     Spi::connect(|client| {
         let mut indexes = Vec::new();
@@ -238,9 +244,6 @@ fn list_indexes() -> Vec<pg_sys::Oid> {
     .unwrap_or_default()
 }
 
-/// The minimum `maintenance_interval` across the database's agentvec
-/// indexes (reloption default applied): the worker sleeps this long between
-/// passes.
 fn pass_interval_ms() -> u64 {
     Spi::connect(|client| {
         let sql = "SELECT COALESCE(MIN((SELECT o.option_value::int FROM pg_options_to_table(c.reloptions) o \
@@ -273,10 +276,6 @@ fn agentvec_run_maintenance(index: PgRelation, budget_rows: default!(i64, "-1"))
     converted
 }
 
-/// The worker's per-index step: run a bounded batch only when the index's
-/// `maintenance_interval` has elapsed since the last pass (fresh indexes are
-/// initialized as just-maintained by `ambuild`, so they are not converted
-/// until their interval passes).  Returns the number of rows converted.
 #[pg_extern]
 fn agentvec_maybe_maintain(index: PgRelation) -> i64 {
     let meta = super::meta_page::AgentVecMetaPage::fetch(&index);
@@ -298,7 +297,9 @@ fn agentvec_maybe_maintain(index: PgRelation) -> i64 {
     converted
 }
 
-/// Convert sealed segments until nothing is sealed or the row budget is spent.
+/// Convert sealed HOT segments first; when row budget remains, compact
+/// high-dead-ratio or fragmented WARM segments (`AV-24`) and garbage-collect
+/// stale router centroids (`AV-22`).
 unsafe fn maintain_inner(index: &PgRelation, budget: i64) -> i64 {
     let mut converted: i64 = 0;
     loop {
@@ -311,5 +312,9 @@ unsafe fn maintain_inner(index: &PgRelation, budget: i64) -> i64 {
             break;
         }
     }
+    if converted < budget {
+        converted += super::consolidate::compact_warm_segments(index);
+    }
+    let _ = super::router::maybe_rebuild_router(index);
     converted
 }

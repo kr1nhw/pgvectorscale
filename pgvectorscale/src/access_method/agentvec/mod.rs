@@ -380,13 +380,45 @@ pub unsafe extern "C-unwind" fn agentvec_amcostestimate(
         1000.0
     };
 
+    // AV-23: Model sublinear routed ANN scan work (HOT HNSW ef_search +
+    // centroid router ef_search + routed WARM/COLD probe fraction) rather than
+    // pricing the index as a 100% full-index scan.
+    let mut lists = 100.0f64;
+    let mut probes = 10.0f64;
+    let mut router_top_m = 8.0f64;
+    let mut warm_target = 1_000_000.0f64;
+
+    if indexinfo_ref.indexoid != pg_sys::InvalidOid {
+        let rel = pg_sys::RelationIdGetRelation(indexinfo_ref.indexoid);
+        if !rel.is_null() {
+            if !(*rel).rd_options.is_null() {
+                let opts = &*((*rel).rd_options as *const options::TSVAgentVecOptions);
+                lists = (opts.ivf_lists.max(1)) as f64;
+                probes = (opts.ivf_probes.max(1)) as f64;
+                router_top_m = (opts.router_top_m.max(1)) as f64;
+                warm_target = (opts.warm_segment_target_rows.max(1)) as f64;
+            }
+            pg_sys::RelationClose(rel);
+        }
+    }
+
+    let probe_fraction = (probes / lists).clamp(0.001, 1.0);
+    let routed_tuples = total_index_tuples.min(router_top_m * warm_target) * probe_fraction;
+    let hot_ef = (crate::access_method::hnswsq::options::HNSW_EF_SEARCH
+        .get()
+        .max(1)) as f64;
+    let router_ef =
+        (options::ROUTER_EF_SEARCH.get() as f64).max((router_top_m * 8.0).max(64.0));
+    let estimated_tuples =
+        (hot_ef + router_ef + routed_tuples).clamp(1.0, total_index_tuples.max(1.0));
+
     let mut generic_costs = pg_sys::GenericCosts {
-        numIndexTuples: total_index_tuples,
+        numIndexTuples: estimated_tuples,
         ..Default::default()
     };
     pg_sys::genericcostestimate(root, path, loop_count, &mut generic_costs);
 
-    *index_startup_cost = generic_costs.indexStartupCost;
+    *index_startup_cost = generic_costs.indexStartupCost + generic_costs.indexTotalCost * 0.25;
     *index_total_cost = generic_costs.indexTotalCost;
     *index_selectivity = generic_costs.indexSelectivity;
     *index_correlation = generic_costs.indexCorrelation;

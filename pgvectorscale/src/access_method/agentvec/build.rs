@@ -36,15 +36,16 @@ fn index_distance_type(indexrel: pg_sys::Relation) -> DistanceType {
 
 /// Vector dimensions of the indexed column (`vector(1536)` has atttypmod 1536).
 fn index_dimensions(index_rel: &PgRelation) -> usize {
-    let dimensions = index_rel
+    let atttypmod = index_rel
         .tuple_desc()
         .get(0)
-        .map(|attr| attr.atttypmod as usize)
-        .unwrap_or(0);
-    if dimensions == 0 {
-        panic!("agentvec: cannot determine vector dimensions from index");
-    }
-    dimensions
+        .map(|attr| attr.atttypmod)
+        .unwrap_or(-1);
+    crate::access_method::pg_vector::validate_typmod_dimension(
+        atttypmod,
+        crate::access_method::hnswsq::types::MAX_DIM,
+        "agentvec",
+    )
 }
 
 /// Create the on-disk skeleton of an empty index: meta page (block 0) plus one

@@ -19,7 +19,7 @@
 //!   Lloyd's algorithm re-seeds empty clusters from the points with the
 //!   largest residual instead of freezing them.
 
-use crate::access_method::distance::DistanceType;
+use crate::access_method::distance::{preprocess_cosine, DistanceType};
 use crate::access_method::ivf::sample::{SliceSource, VectorSource};
 use rand::prelude::*;
 use rand::rngs::SmallRng;
@@ -51,6 +51,30 @@ fn chunk_rows(dim: usize) -> usize {
     (CHUNK_BYTES / (dim.max(1) * std::mem::size_of::<f32>())).max(1)
 }
 
+/// Deduct the working memory of `kmeans_plus_plus_init_from` +
+/// `lloyds_algorithm_from` (`centroids` + flat `new_centroids` + chunk buffer
+/// + per-point assignment/residual arrays) from `training_budget` so an
+/// in-memory reservoir plus k-means state never overshoots
+/// `0.5 * maintenance_work_mem` (`AV-29a`).
+pub fn reservoir_ram_budget(
+    training_budget: usize,
+    lists: usize,
+    dim: usize,
+    sample_cap: usize,
+) -> usize {
+    let centroid_bytes = 2usize
+        .saturating_mul(lists)
+        .saturating_mul(dim)
+        .saturating_mul(std::mem::size_of::<f32>());
+    let per_point_bytes = sample_cap.saturating_mul(20); // u32 assignment + (f64, u32) residual
+    let chunk_bytes = 4 * 1024 * 1024;
+    training_budget.saturating_sub(
+        centroid_bytes
+            .saturating_add(per_point_bytes)
+            .saturating_add(chunk_bytes),
+    )
+}
+
 /// Maximum iterations for Lloyd's algorithm.
 pub const MAX_KMEANS_ITERATIONS: usize = 100;
 
@@ -65,12 +89,74 @@ const CONVERGENCE_EPSILON: f64 = 1e-4;
 /// seeded.
 const SEED_DUPLICATE_EPSILON: f64 = 1e-6;
 
-/// Return the squared distance between `a` and `b` as a finite f64.
+/// Whether centroids live on the unit sphere (`AV-18`: spherical k-means for
+/// both `Cosine` and `InnerProduct`).
 ///
-/// The distance functions return `f32` squared L2 (or a metric equivalent), so
-/// the caller's accumulation is exact enough in f64; `NaN` is mapped to `+inf`
-/// so it can never win a comparison (`f32::total_cmp` would order it *above*
-/// `+inf`, which silently poisons selection).
+/// * `Cosine`: `distance_cosine(a, b) = 1 - <a, b>` requires both operands to
+///   have unit L2 norm; unnormalized Euclidean cluster means have `||c|| < 1`,
+///   distorting Voronoi cell boundaries and panicking debug norm assertions.
+/// * `InnerProduct`: `argmin_c (-<x, c>)` collapses into a single dominant
+///   high-norm cluster if centroids have unequal norms.  Keeping `||c|| = 1`
+///   partitions data and queries into exact angular cones (spherical k-means)
+///   while preserving the algebraic residual identity `<o, q> = <c, q> + <o - c, q>`.
+#[inline]
+fn uses_unit_centroids(distance_type: DistanceType) -> bool {
+    matches!(
+        distance_type,
+        DistanceType::Cosine | DistanceType::InnerProduct
+    )
+}
+
+/// Non-negative seeding dissimilarity in `[0, +inf)` for k-means++ (`AV-18`).
+///
+/// `distance_inner_product(x, c) = -<x, c>` is signed and negative for aligned
+/// vectors (and maximally negative at `x == c`!), which caused positive-orthant
+/// datasets to compute `scale < 0` and abort seeding after 1 centroid, or give
+/// maximum weight to exact duplicates.  For spherical metrics (`Cosine` and
+/// `InnerProduct`, where `c` is unit-normalized), angular dissimilarity
+/// `1 - cos(x, c) in [0, 2]` is 0 iff `x` is collinear with `c` (or zero) and
+/// strictly positive for distinct directions.
+#[inline]
+fn seeding_dissimilarity(row: &[f32], centroid: &[f32], distance_type: DistanceType) -> f64 {
+    match distance_type {
+        DistanceType::L2 => {
+            let d = distance_type.get_distance_function()(row, centroid);
+            if d.is_nan() {
+                f64::INFINITY
+            } else {
+                (d as f64).max(0.0)
+            }
+        }
+        DistanceType::Cosine | DistanceType::InnerProduct => {
+            let mut dot = 0.0f64;
+            let mut row_norm2 = 0.0f64;
+            let mut cent_norm2 = 0.0f64;
+            for (&x, &c) in row.iter().zip(centroid.iter()) {
+                let xf = x as f64;
+                let cf = c as f64;
+                dot += xf * cf;
+                row_norm2 += xf * xf;
+                cent_norm2 += cf * cf;
+            }
+            if !dot.is_finite() || !row_norm2.is_finite() || !cent_norm2.is_finite() {
+                return f64::INFINITY;
+            }
+            let denom = (row_norm2 * cent_norm2).sqrt();
+            if denom <= f64::EPSILON {
+                // Zero vector carries no direction; treat as coinciding if centroid is also zero.
+                if row_norm2 <= f64::EPSILON && cent_norm2 <= f64::EPSILON {
+                    0.0
+                } else {
+                    1.0
+                }
+            } else {
+                (1.0 - (dot / denom).clamp(-1.0, 1.0)).max(0.0)
+            }
+        }
+    }
+}
+
+/// Return the distance between `a` and `b` as a finite f64 (`NaN` -> `+inf`).
 #[inline]
 fn finite_distance(d: f32) -> f64 {
     if d.is_nan() {
@@ -80,19 +166,29 @@ fn finite_distance(d: f32) -> f64 {
     }
 }
 
+/// Non-negative cluster fit residual used to rank worst-fit points when
+/// re-seeding empty clusters and scaling Lloyd's convergence tolerance (`AV-18`).
+#[inline]
+fn point_residual(row: &[f32], best_dist: f64, distance_type: DistanceType) -> f64 {
+    if !best_dist.is_finite() {
+        return f64::INFINITY;
+    }
+    match distance_type {
+        DistanceType::InnerProduct => {
+            // `best_dist = -<row, c>` with `||c|| == 1`, so `||row|| + best_dist = ||row|| - <row, c> >= 0`
+            // measures how much inner-product gain `row` leaves on the table.
+            let norm = row
+                .iter()
+                .map(|&v| (v as f64) * (v as f64))
+                .sum::<f64>()
+                .sqrt();
+            (norm + best_dist).max(0.0)
+        }
+        DistanceType::L2 | DistanceType::Cosine => best_dist.max(0.0),
+    }
+}
+
 /// K-means++ initialization: select up to `k` initial centroids from the data.
-///
-/// Returns **at most** `k` centroids: fewer when the sample does not contain
-/// that many distinct directions, which is the case that used to collapse the
-/// index into one populated list plus `k - 1` empty ones.  Callers must use the
-/// returned length as the index's list count.
-///
-/// Each centroid is drawn with probability proportional to `D(x)²` where
-/// `D(x)` is the distance to the nearest centroid chosen so far.  The draw is
-/// performed in a single pass per centroid with a weighted reservoir
-/// (Efraimidis–Spirakis: keep the item with the largest `u^(1/w)`), which needs
-/// no running total — the previous `cumulative >= threshold` scan needed one and
-/// turned a `+inf` total into "always pick the last point".
 pub fn kmeans_plus_plus_init(
     vectors: &[Vec<f32>],
     k: usize,
@@ -103,11 +199,6 @@ pub fn kmeans_plus_plus_init(
 }
 
 /// [`kmeans_plus_plus_init`] over a streamed [`VectorSource`].
-///
-/// Each centroid costs one sweep over the source: the same pass updates the
-/// distance to the nearest chosen centroid and draws the next one with a
-/// weighted reservoir, so a sample that lives in a temp file is read `k` times
-/// sequentially and never has to be resident.
 pub fn kmeans_plus_plus_init_from<S: VectorSource>(
     source: &mut S,
     k: usize,
@@ -119,25 +210,39 @@ pub fn kmeans_plus_plus_init_from<S: VectorSource>(
         return Vec::new();
     }
 
-    // Seeding runs over a bounded prefix of the sample (`seed_rows`): the
-    // reservoir's slots are exchangeable, so any subset is a uniform sample, and
-    // this bounds seeding to `k × seed_rows × dim` work.
     let seed_n = seed_rows(k, dim).min(n);
-    let k = k.min(seed_n); // Can't have more centroids than data points
-    let dist_fn = distance_type.get_distance_function();
+    let k = k.min(seed_n);
     let rows_per_chunk = chunk_rows(dim);
+    let unit_norm = uses_unit_centroids(distance_type);
 
     let mut rng = SmallRng::from_entropy();
     let mut centroids: Vec<Vec<f32>> = Vec::with_capacity(k);
     let mut buf: Vec<f32> = Vec::new();
 
-    // Step 1: choose the first centroid uniformly at random.
-    let first = rng.gen_range(0..seed_n);
+    // Step 1: choose the first centroid uniformly at random (preferring a
+    // non-zero vector for spherical metrics if the first draw happens to be zero).
+    let mut first = rng.gen_range(0..seed_n);
     source.read_chunk(first, 1, &mut buf);
-    centroids.push(buf[..dim].to_vec());
+    let mut c0 = buf[..dim].to_vec();
+    if unit_norm {
+        preprocess_cosine(&mut c0);
+        if c0.iter().all(|&v| v == 0.0) {
+            for probe in 0..seed_n.min(32) {
+                let candidate_idx = (first + probe + 1) % seed_n;
+                source.read_chunk(candidate_idx, 1, &mut buf);
+                let mut cand = buf[..dim].to_vec();
+                preprocess_cosine(&mut cand);
+                if cand.iter().any(|&v| v != 0.0) {
+                    first = candidate_idx;
+                    c0 = cand;
+                    break;
+                }
+            }
+        }
+    }
+    let _ = first;
+    centroids.push(c0);
 
-    // Distances to the chosen set, and the sample's distance scale (the mean
-    // distance to the first centroid), which the duplicate test is relative to.
     let mut min_distances = vec![0.0f64; seed_n];
     let mut distance_sum = 0.0f64;
     let mut start = 0usize;
@@ -149,7 +254,7 @@ pub fn kmeans_plus_plus_init_from<S: VectorSource>(
         source.check_interrupts();
         for r in 0..rows {
             let row = &buf[r * dim..(r + 1) * dim];
-            let d = finite_distance(dist_fn(row, &centroids[0]));
+            let d = seeding_dissimilarity(row, &centroids[0], distance_type);
             min_distances[start + r] = d;
             if d.is_finite() {
                 distance_sum += d;
@@ -159,15 +264,13 @@ pub fn kmeans_plus_plus_init_from<S: VectorSource>(
     }
     let scale = distance_sum / seed_n as f64;
     if !(scale > 0.0) || !scale.is_finite() {
-        // Every point coincides with the first centroid: there is no second
-        // distinct direction to seed from.
         return centroids;
     }
     let duplicate_threshold = SEED_DUPLICATE_EPSILON * scale;
 
-    // Steps 2..k: draw the next centroid with weight `D(x)²`, one sweep each.
+    // Steps 2..k: draw the next centroid with weight proportional to dissimilarity.
     for _ in 1..k {
-        let last_centroid = centroids.last().unwrap().clone();
+        let last_idx = centroids.len() - 1;
         let mut chosen: Option<usize> = None;
         let mut best_key = 0.0f64;
         let mut start = 0usize;
@@ -180,21 +283,14 @@ pub fn kmeans_plus_plus_init_from<S: VectorSource>(
             for r in 0..rows {
                 let i = start + r;
                 let row = &buf[r * dim..(r + 1) * dim];
-                let d = finite_distance(dist_fn(row, &last_centroid));
+                let d = seeding_dissimilarity(row, &centroids[last_idx], distance_type);
                 if d < min_distances[i] {
                     min_distances[i] = d;
                 }
-                // `abs()` keeps the weight meaningful for inner-product
-                // "distance", which is signed; a no-op for non-negative metrics.
-                let w = min_distances[i].abs();
+                let w = min_distances[i];
                 if !(w > duplicate_threshold) || !w.is_finite() {
                     continue;
                 }
-                // Weighted reservoir sampling: `u^(1/w)` is the Efraimidis–Spirakis
-                // key, and keeping its maximum over the stream samples
-                // proportional to the weight without needing the running total
-                // the old `cumulative >= threshold` scan required (whose `+inf`
-                // total made every draw fall through to the last point).
                 let u: f64 = rng.gen_range(f64::MIN_POSITIVE..1.0);
                 let key = u.powf(1.0 / w);
                 if chosen.is_none() || key > best_key {
@@ -206,26 +302,20 @@ pub fn kmeans_plus_plus_init_from<S: VectorSource>(
         }
 
         let Some(idx) = chosen else {
-            // No point is meaningfully farther from the chosen set than an
-            // existing centroid is: the sample has `centroids.len()` distinct
-            // directions, and inventing more would only create empty lists.
             return centroids;
         };
         source.read_chunk(idx, 1, &mut buf);
-        centroids.push(buf[..dim].to_vec());
+        let mut next_c = buf[..dim].to_vec();
+        if unit_norm {
+            preprocess_cosine(&mut next_c);
+        }
+        centroids.push(next_c);
     }
 
     centroids
 }
 
 /// Lloyd's algorithm: iteratively refine centroids by assignment and update.
-///
-/// Empty clusters are re-seeded from the points with the largest residual
-/// (instead of keeping their seed, which leaves an attractive centroid with no
-/// entries behind — see the module docs), and convergence is measured as
-/// centroid movement relative to the mean intra-cluster distance instead of
-/// comparing bit patterns, so the usual build converges in a handful of
-/// iterations rather than always running the maximum.
 pub fn lloyds_algorithm(
     vectors: &[Vec<f32>],
     centroids: &mut [Vec<f32>],
@@ -237,10 +327,6 @@ pub fn lloyds_algorithm(
 }
 
 /// [`lloyds_algorithm`] over a streamed [`VectorSource`].
-///
-/// Two sweeps per iteration (assign, then accumulate) and no allocation that
-/// grows with the sample other than three per-point arrays — the sample itself
-/// can live in a temp file.
 pub fn lloyds_algorithm_from<S: VectorSource>(
     source: &mut S,
     centroids: &mut [Vec<f32>],
@@ -253,21 +339,27 @@ pub fn lloyds_algorithm_from<S: VectorSource>(
         return centroids.to_vec();
     }
 
+    let unit_norm = uses_unit_centroids(distance_type);
+    if unit_norm {
+        for c in centroids.iter_mut() {
+            preprocess_cosine(c);
+        }
+    }
+
     let dist_fn = distance_type.get_distance_function();
     let k = centroids.len();
     let rows_per_chunk = chunk_rows(dim);
     let mut buf: Vec<f32> = Vec::new();
 
-    // Per-point state: cluster, residual (for empty-cluster re-seeding).  Small
-    // and fixed, unlike the sample itself.
+    // Per-point state + flat `k * dim` accumulator (`AV-29a`: eliminates `k`
+    // separate heap Vec headers and improves cache locality).
     let mut assignments = vec![0u32; n];
     let mut residuals = vec![(0.0f64, 0u32); n];
-    let mut new_centroids = vec![vec![0.0f32; dim]; k];
+    let mut new_centroids = vec![0.0f32; k * dim];
     let mut counts = vec![0usize; k];
 
     for _iter in 0..max_iterations {
-        // Sweep 1: assign each row to its nearest centroid, remembering the
-        // residual so empty clusters can be re-seeded from the worst points.
+        // Sweep 1: assign each row to its nearest centroid.
         let mut residual_sum = 0.0f64;
         let mut start = 0usize;
         while start < n {
@@ -287,18 +379,18 @@ pub fn lloyds_algorithm_from<S: VectorSource>(
                         best_cluster = c as u32;
                     }
                 }
+                let res = point_residual(row, best_dist, distance_type);
                 assignments[start + r] = best_cluster;
-                residuals[start + r] = (best_dist, (start + r) as u32);
-                if best_dist.is_finite() {
-                    residual_sum += best_dist;
+                residuals[start + r] = (res, (start + r) as u32);
+                if res.is_finite() {
+                    residual_sum += res;
                 }
             }
             start += rows;
         }
-        let mean_residual = residual_sum / n as f64;
+        let mean_residual = (residual_sum / n as f64).abs();
 
-        // Re-seed empty clusters from the worst-fit points of populated ones,
-        // so no cluster stays empty while the sample has `k` distinct points.
+        // Re-seed empty clusters from the worst-fit points of populated ones.
         counts.fill(0);
         for &c in &assignments {
             counts[c as usize] += 1;
@@ -315,8 +407,6 @@ pub fn lloyds_algorithm_from<S: VectorSource>(
                         continue;
                     }
                     let from = assignments[point as usize] as usize;
-                    // Never drain a cluster below one member: that only moves the
-                    // emptiness around.
                     if counts[from] <= 1 {
                         continue;
                     }
@@ -329,9 +419,7 @@ pub fn lloyds_algorithm_from<S: VectorSource>(
         }
 
         // Sweep 2: accumulate the per-cluster sums from the final assignments.
-        for row in &mut new_centroids {
-            row.fill(0.0);
-        }
+        new_centroids.fill(0.0);
         let mut start = 0usize;
         while start < n {
             let rows = source.read_chunk(start, rows_per_chunk, &mut buf);
@@ -342,7 +430,7 @@ pub fn lloyds_algorithm_from<S: VectorSource>(
             for r in 0..rows {
                 let c = assignments[start + r] as usize;
                 let row = &buf[r * dim..(r + 1) * dim];
-                let target = &mut new_centroids[c];
+                let target = &mut new_centroids[c * dim..(c + 1) * dim];
                 for (j, &val) in row.iter().enumerate() {
                     target[j] += val;
                 }
@@ -350,7 +438,8 @@ pub fn lloyds_algorithm_from<S: VectorSource>(
             start += rows;
         }
 
-        // Turn the sums into means and measure convergence.
+        // Turn the sums into means (unit-normalized for Cosine / InnerProduct)
+        // and measure convergence.
         let mut max_movement = 0.0f64;
         let mut changed = false;
         for c in 0..k {
@@ -358,12 +447,18 @@ pub fn lloyds_algorithm_from<S: VectorSource>(
                 continue;
             }
             let count = counts[c] as f32;
+            let target = &mut new_centroids[c * dim..(c + 1) * dim];
+            for val in target.iter_mut() {
+                *val /= count;
+            }
+            if unit_norm {
+                preprocess_cosine(target);
+            }
             let mut movement = 0.0f64;
             for j in 0..dim {
-                new_centroids[c][j] /= count;
-                let delta = (new_centroids[c][j] - centroids[c][j]) as f64;
+                let delta = (target[j] - centroids[c][j]) as f64;
                 movement = movement.max(delta.abs());
-                centroids[c][j] = new_centroids[c][j];
+                centroids[c][j] = target[j];
             }
             max_movement = max_movement.max(movement);
             changed |= movement > 0.0;
@@ -372,7 +467,7 @@ pub fn lloyds_algorithm_from<S: VectorSource>(
         if !changed {
             break;
         }
-        if max_movement <= CONVERGENCE_EPSILON * mean_residual.max(f64::MIN_POSITIVE) {
+        if max_movement <= CONVERGENCE_EPSILON * mean_residual.max(1e-6) {
             break;
         }
     }
@@ -380,26 +475,16 @@ pub fn lloyds_algorithm_from<S: VectorSource>(
     centroids.to_vec()
 }
 
-/// The number of training vectors worth keeping for `lists` centroids.
-///
-/// Fixed points per centroid (the rule this codebase already used for the
-/// consolidation path, and the faiss default) rather than a fixed total: a
-/// 10-list index does not need the 30 000-vector sample that a 1 000-list one
-/// does, and at 1024-d that sample is ~120 MB of heap.  `None` means "the
-/// caller has a cap of its own" — this only answers the quality question.
+/// Fixed points per centroid for training sample sizing.
 pub const POINTS_PER_CENTROID: usize = 256;
 
 /// Smallest useful training sample.
 pub const MIN_SAMPLE_SIZE: usize = 1_024;
 
-/// Largest training sample (centroid quality plateaus well before this; it also
-/// bounds the temp space a streamed sample occupies).
+/// Largest training sample.
 pub const MAX_SAMPLE_SIZE: usize = 30_000;
 
 /// Training sample size implied by the requested list count.
-///
-/// `vectors` caps it at the number of available rows.  See
-/// [`POINTS_PER_CENTROID`] for why the rule is size-per-centroid.
 pub fn training_sample_size(lists: usize, vectors: usize) -> usize {
     let per_centroid = lists.saturating_mul(POINTS_PER_CENTROID);
     per_centroid
@@ -424,7 +509,6 @@ mod tests {
 
     #[test]
     fn test_kmeans_plus_plus_init_basic() {
-        // 4 well-separated 2D clusters
         let vectors: Vec<Vec<f32>> = vec![
             vec![0.0, 0.0],
             vec![0.1, 0.1],
@@ -438,7 +522,6 @@ mod tests {
 
         let centroids = kmeans_plus_plus_init(&vectors, 4, DistanceType::L2);
         assert_eq!(centroids.len(), 4);
-        // Each centroid should be one of the input vectors
         for c in &centroids {
             assert!(vectors.contains(c));
         }
@@ -457,7 +540,6 @@ mod tests {
     fn test_kmeans_plus_plus_init_k_greater_than_n() {
         let vectors: Vec<Vec<f32>> = vec![vec![1.0, 2.0], vec![3.0, 4.0]];
         let centroids = kmeans_plus_plus_init(&vectors, 10, DistanceType::L2);
-        // Should cap at n
         assert_eq!(centroids.len(), 2);
     }
 
@@ -475,12 +557,6 @@ mod tests {
         assert!(centroids.is_empty());
     }
 
-    /// The C-13 trigger: a sample of identical vectors must collapse to a
-    /// single centroid instead of `k` copies of one point.
-    ///
-    /// With `k` identical centroids every list but one is empty *and* every
-    /// centroid distance is exactly equal, so probe selection is free to pick
-    /// nothing but empty lists — the zero-row scan.
     #[test]
     fn test_kmeans_plus_plus_init_duplicate_vectors_collapse_to_one() {
         let vectors: Vec<Vec<f32>> = vec![vec![0.25f32, -0.5, 0.75]; 1_000];
@@ -493,12 +569,9 @@ mod tests {
         assert_eq!(refined.len(), 1);
     }
 
-    /// Duplicates mixed into otherwise distinct data must not produce
-    /// duplicate centroids either: seeding rejects the duplicates.
     #[test]
     fn test_kmeans_plus_plus_init_ignores_duplicate_mass() {
         let mut vectors: Vec<Vec<f32>> = (0..200).map(|i| vec![i as f32, 0.0]).collect();
-        // A large block of exact duplicates must not win the seeding draws.
         vectors.extend(std::iter::repeat(vec![0.0f32, 0.0]).take(800));
 
         let centroids = kmeans_plus_plus_init(&vectors, 20, DistanceType::L2);
@@ -510,14 +583,8 @@ mod tests {
         assert!(centroids.len() >= 10, "got {} centroids", centroids.len());
     }
 
-    /// Lloyd's algorithm must leave no cluster empty when the sample has at
-    /// least `k` distinct points — an empty cluster is an attractive centroid
-    /// with no entries behind it.
     #[test]
     fn test_lloyds_algorithm_leaves_no_empty_cluster() {
-        // 100 distinct points on a line, 10 centroids: the initial seeding is
-        // deliberately poor (two seeds land on the same point) so the empty
-        // cluster re-seeding has work to do.
         let vectors: Vec<Vec<f32>> = (0..100).map(|i| vec![i as f32, 0.0]).collect();
         let mut centroids: Vec<Vec<f32>> = vec![
             vec![0.0, 0.0],
@@ -553,8 +620,6 @@ mod tests {
         );
     }
 
-    /// Duplicate-heavy input must not leave empty clusters either, once the
-    /// seeding has produced the right number of centroids.
     #[test]
     fn test_lloyds_algorithm_populates_clusters_with_duplicates() {
         let mut vectors: Vec<Vec<f32>> = (0..50).map(|i| vec![(i * 2) as f32, 0.0]).collect();
@@ -596,7 +661,6 @@ mod tests {
 
     #[test]
     fn test_lloyds_algorithm_converges() {
-        // Two clear clusters
         let vectors: Vec<Vec<f32>> = vec![
             vec![0.0, 0.0],
             vec![0.1, 0.1],
@@ -606,18 +670,13 @@ mod tests {
             vec![10.2, 10.0],
         ];
 
-        // Start with poor initial centroids
         let mut centroids = vec![vec![0.0, 0.0], vec![10.0, 10.0]];
         let result = lloyds_algorithm(&vectors, &mut centroids, 100, DistanceType::L2);
 
         assert_eq!(result.len(), 2);
 
-        // After convergence, centroids should be near the cluster means
-        // Cluster 1 mean: (0.1, 0.0333...), Cluster 2 mean: (10.1, 10.0333...)
         let c0 = &result[0];
         let c1 = &result[1];
-
-        // One centroid should be near (0.1, 0.033) and other near (10.1, 10.033)
         let near_origin = |c: &[f32]| c[0] < 5.0 && c[1] < 5.0;
         let near_ten = |c: &[f32]| c[0] > 5.0 && c[1] > 5.0;
 
@@ -627,27 +686,15 @@ mod tests {
             result
         );
 
-        // Check actual values are close to expected means
         let expected_c1 = vec![0.1, 0.033333334];
         let expected_c2 = vec![10.1, 10.033333];
-
         let (actual_c1, actual_c2) = if near_origin(c0) { (c0, c1) } else { (c1, c0) };
 
         for (a, e) in actual_c1.iter().zip(expected_c1.iter()) {
-            assert!(
-                (a - e).abs() < 1e-4,
-                "Expected ~{:?}, got {:?}",
-                expected_c1,
-                actual_c1
-            );
+            assert!((a - e).abs() < 1e-4);
         }
         for (a, e) in actual_c2.iter().zip(expected_c2.iter()) {
-            assert!(
-                (a - e).abs() < 1e-4,
-                "Expected ~{:?}, got {:?}",
-                expected_c2,
-                actual_c2
-            );
+            assert!((a - e).abs() < 1e-4);
         }
     }
 
@@ -658,7 +705,6 @@ mod tests {
         let result = lloyds_algorithm(&vectors, &mut centroids, 100, DistanceType::L2);
 
         assert_eq!(result.len(), 1);
-        // Mean of all vectors: (3.0, 4.0)
         assert!((result[0][0] - 3.0).abs() < 1e-5);
         assert!((result[0][1] - 4.0).abs() < 1e-5);
     }
@@ -682,7 +728,6 @@ mod tests {
 
     #[test]
     fn test_lloyds_algorithm_max_iterations() {
-        // Should terminate even with max_iterations = 1
         let vectors: Vec<Vec<f32>> = vec![vec![0.0, 0.0], vec![10.0, 10.0]];
         let mut centroids = vec![vec![0.0, 0.0], vec![10.0, 10.0]];
         let result = lloyds_algorithm(&vectors, &mut centroids, 1, DistanceType::L2);
@@ -691,16 +736,22 @@ mod tests {
 
     #[test]
     fn test_lloyds_algorithm_cosine() {
-        // Vectors pointing in different directions
-        let vectors: Vec<Vec<f32>> = vec![
+        let mut vectors: Vec<Vec<f32>> = vec![
             vec![1.0, 0.0],
             vec![0.99, 0.01],
             vec![0.0, 1.0],
             vec![0.01, 0.99],
         ];
+        for v in &mut vectors {
+            preprocess_cosine(v);
+        }
         let mut centroids = vec![vec![1.0, 0.0], vec![0.0, 1.0]];
         let result = lloyds_algorithm(&vectors, &mut centroids, 100, DistanceType::Cosine);
         assert_eq!(result.len(), 2);
+        for c in &result {
+            let norm: f32 = c.iter().map(|x| x * x).sum::<f32>().sqrt();
+            assert!((norm - 1.0).abs() < 1e-5, "cosine centroid must stay unit norm: {norm}");
+        }
     }
 
     #[test]
@@ -716,9 +767,58 @@ mod tests {
         assert_eq!(result.len(), 2);
     }
 
+    /// AV-18 acceptance gate: positive-orthant multi-scale InnerProduct data
+    /// and Cosine data must seed `k` distinct unit-norm centroids (no single-
+    /// centroid collapse from negative `<x, c>` scale, and no norm-runaway
+    /// cluster swallowing in Lloyd's).
+    #[test]
+    fn av18_positive_orthant_ip_and_cosine_spherical_kmeans() {
+        // 4 cones in the strictly positive orthant with wildly different norms (1x..20x).
+        let mut ip_vecs: Vec<Vec<f32>> = Vec::new();
+        let bases = [
+            [10.0f32, 0.2, 0.2, 0.2],
+            [0.2, 5.0, 0.2, 0.2],
+            [0.2, 0.2, 1.0, 0.2],
+            [0.2, 0.2, 0.2, 20.0],
+        ];
+        for (ci, b) in bases.iter().enumerate() {
+            for j in 0..20 {
+                let jitter = (j as f32) * 0.005;
+                let mut v = b.to_vec();
+                v[(ci + 1) % 4] += jitter;
+                ip_vecs.push(v);
+            }
+        }
+
+        let mut ip_centroids = kmeans_plus_plus_init(&ip_vecs, 4, DistanceType::InnerProduct);
+        assert_eq!(
+            ip_centroids.len(),
+            4,
+            "positive-orthant IP must seed all 4 cones instead of collapsing to 1"
+        );
+        let refined_ip =
+            lloyds_algorithm(&ip_vecs, &mut ip_centroids, 50, DistanceType::InnerProduct);
+        assert_eq!(distinct_centroids(&refined_ip), 4);
+        let dist_fn = DistanceType::InnerProduct.get_distance_function();
+        let mut counts = [0usize; 4];
+        for c in &refined_ip {
+            let norm = c.iter().map(|x| x * x).sum::<f32>().sqrt();
+            assert!((norm - 1.0).abs() < 1e-4, "IP centroid norm {norm}");
+        }
+        for v in &ip_vecs {
+            let best = (0..4)
+                .min_by(|&a, &b| dist_fn(v, &refined_ip[a]).total_cmp(&dist_fn(v, &refined_ip[b])))
+                .unwrap();
+            counts[best] += 1;
+        }
+        assert!(
+            counts.iter().all(|&c| c == 20),
+            "multi-scale cones must stay balanced without norm-runaway collapse, got {counts:?}"
+        );
+    }
+
     #[test]
     fn test_full_pipeline_init_then_lloyds() {
-        // Test the full pipeline: init + refinement
         let vectors: Vec<Vec<f32>> = vec![
             vec![0.0, 0.0],
             vec![0.1, 0.0],
@@ -734,10 +834,8 @@ mod tests {
         let result = lloyds_algorithm(&vectors, &mut centroids, 100, DistanceType::L2);
         assert_eq!(result.len(), 2);
 
-        // Verify centroids converged to cluster means
         let mean1 = vec![0.033333334, 0.033333334];
         let mean2 = vec![100.03333, 100.03333];
-
         let matches = |c: &[f32], expected: &[f32]| {
             c.iter()
                 .zip(expected.iter())
@@ -754,12 +852,10 @@ mod tests {
 
     #[test]
     fn test_training_sample_size_scales_with_lists() {
-        // 256 points per centroid, floored at MIN and capped at MAX.
         assert_eq!(training_sample_size(10, 1_000_000), 2_560);
         assert_eq!(training_sample_size(100, 1_000_000), 25_600);
         assert_eq!(training_sample_size(1, 1_000_000), MIN_SAMPLE_SIZE);
         assert_eq!(training_sample_size(1_000, 1_000_000), MAX_SAMPLE_SIZE);
-        // Never more than the data available.
         assert_eq!(training_sample_size(100, 1_000), 1_000);
         assert_eq!(training_sample_size(0, 1_000), MIN_SAMPLE_SIZE.min(1_000));
     }

@@ -344,6 +344,14 @@ pub static BOUND_SIGMA: pgrx::GucSetting<f64> = pgrx::GucSetting::<f64>::new(1.5
 /// `(router_top_m * 8).max(64)`).
 pub static ROUTER_EF_SEARCH: pgrx::GucSetting<i32> = pgrx::GucSetting::<i32>::new(0);
 
+/// Hard cap on total candidates retained across all searched segments in a
+/// single `agentvec` query (`0` = derive automatically from `work_mem`, AV-28b).
+pub static MAX_SCAN_CANDIDATES: pgrx::GucSetting<i32> = pgrx::GucSetting::<i32>::new(0);
+
+/// Per-backend byte budget (in MiB) for the immutable `IvfCentroidPage` LRU
+/// cache (`agentvec.centroid_cache_mb`, default 32 MiB, AV-28c).
+pub static CENTROID_CACHE_MB: pgrx::GucSetting<i32> = pgrx::GucSetting::<i32>::new(32);
+
 /// Register the `agentvec` reloptions.  Called from `_PG_init`.
 pub unsafe fn init() {
     RELOPT_KIND_AGENTVEC = pg_sys::add_reloption_kind();
@@ -488,6 +496,26 @@ pub unsafe fn init() {
         c"When 0, uses max(router_top_m * 8, 64).",
         &ROUTER_EF_SEARCH,
         0,
+        4096,
+        pgrx::GucContext::Userset,
+        pgrx::GucFlags::default(),
+    );
+    pgrx::GucRegistry::define_int_guc(
+        c"agentvec.max_scan_candidates",
+        c"Maximum candidates buffered across segments during an agentvec scan (0 = derive from work_mem)",
+        c"Bounds peak query memory when probing large IVF segments with search_candidates = 0.",
+        &MAX_SCAN_CANDIDATES,
+        0,
+        2_000_000_000,
+        pgrx::GucContext::Userset,
+        pgrx::GucFlags::default(),
+    );
+    pgrx::GucRegistry::define_int_guc(
+        c"agentvec.centroid_cache_mb",
+        c"Maximum per-backend memory (MiB) used by the agentvec IVF centroid cache",
+        c"Bounds resident centroid cache memory across high-dimensional multi-index workloads.",
+        &CENTROID_CACHE_MB,
+        1,
         4096,
         pgrx::GucContext::Userset,
         pgrx::GucFlags::default(),

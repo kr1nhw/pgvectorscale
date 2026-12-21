@@ -23,6 +23,56 @@ impl PgVectorInternal {
     }
 }
 
+/// Validate an indexed `vector(N)` column's `atttypmod` against `[1, max_dim]`.
+///
+/// Untyped `vector` columns carry `atttypmod == -1`; casting `-1` to `usize`
+/// wraps to `usize::MAX` and causes immediate multi-exabyte allocation failures.
+pub fn validate_typmod_dimension(atttypmod: i32, max_dim: usize, am_name: &str) -> usize {
+    if atttypmod < 1 {
+        pgrx::ereport!(
+            ERROR,
+            pgrx::pg_sys::errcodes::PgSqlErrorCode::ERRCODE_INVALID_PARAMETER_VALUE,
+            format!(
+                "{am_name}: indexed vector column must specify a fixed dimension (e.g. vector(128))"
+            )
+        );
+    }
+    let dim = atttypmod as usize;
+    if dim > max_dim {
+        pgrx::ereport!(
+            ERROR,
+            pgrx::pg_sys::errcodes::PgSqlErrorCode::ERRCODE_PROGRAM_LIMIT_EXCEEDED,
+            format!("{am_name}: column cannot have more than {max_dim} dimensions (got {dim})")
+        );
+    }
+    dim
+}
+
+/// Validate that a runtime vector slice matches `expected_dim` and contains no
+/// `NaN` or `Infinity` values.
+#[inline]
+pub fn validate_vector_slice(slice: &[f32], expected_dim: usize, am_name: &str) {
+    if slice.len() != expected_dim {
+        pgrx::ereport!(
+            ERROR,
+            pgrx::pg_sys::errcodes::PgSqlErrorCode::ERRCODE_DATA_EXCEPTION,
+            format!(
+                "{am_name}: expected {expected_dim} dimensions, got {}",
+                slice.len()
+            )
+        );
+    }
+    for &v in slice {
+        if !v.is_finite() {
+            pgrx::ereport!(
+                ERROR,
+                pgrx::pg_sys::errcodes::PgSqlErrorCode::ERRCODE_DATA_EXCEPTION,
+                format!("{am_name}: vector coordinates must be finite (NaN/Infinity not allowed)")
+            );
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct PgVector {
     index_distance: Option<*mut PgVectorInternal>,

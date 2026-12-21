@@ -8,12 +8,6 @@
 //! * quantized layouts: the emitted value is a provable lower bound of the
 //!   exact operator value and `xs_recheckorderby` is true, so the executor
 //!   recomputes the exact value per tuple and restores exact ordering.
-//!
-//! Divergences from the reference, and only these: the scan keeps a pin-less
-//! heap-TID emission (pgvector returns heap TIDs with no index-page pin), the
-//! quantized layouts materialize the encoded vectors of admitted candidates
-//! (the reference never materializes values in a scan), and the query vector
-//! is a decoded/normalized `Vec<f32>`.
 
 use pgrx::pg_sys;
 use pgrx::*;
@@ -28,7 +22,7 @@ use crate::access_method::hnswsq::quantize::Sq8QueryState;
 use crate::access_method::hnswsq::quantize::{self, HnswPrecision};
 use crate::access_method::hnswsq::types::*;
 use crate::access_method::hnswsq::utils::*;
-use crate::access_method::pg_vector::PgVectorInternal;
+use crate::access_method::pg_vector::{validate_vector_slice, PgVectorInternal};
 
 /// The scan state (pgvector `HnswScanOpaqueData` + the emission contract).
 pub struct ScanState {
@@ -59,9 +53,7 @@ pub struct ScanState {
     pub norm_q: f32,
 }
 
-/// Whether the scan materializes the encoded vectors of admitted candidates
-/// (the quantized layouts need them for their lower bounds; `plain` never
-/// does — the pgvector reference never materializes in a scan at all).
+/// Whether the scan materializes the encoded vectors of admitted candidates.
 fn scan_load_vec(precision: HnswPrecision) -> bool {
     precision != HnswPrecision::Plain
 }
@@ -69,13 +61,12 @@ fn scan_load_vec(precision: HnswPrecision) -> bool {
 /// `GetScanItems` (hnswscan.c): layered descent (ef = 1) then the layer-0
 /// search with `ef_search`.
 unsafe fn get_scan_items(state: &mut ScanState, index: pg_sys::Relation) -> Vec<SearchCandidate> {
-    let q = if state.q.is_empty() {
-        None
-    } else {
-        Some(state.q.as_slice())
-    };
+    if state.q.is_empty() {
+        return Vec::new();
+    }
+    let q = Some(state.q.as_slice());
 
-    // SQ8: quantize the query once for the whole scan (see sq8_query_state).
+    // SQ8: quantize the query once for the whole scan.
     state.qstate = q
         .map(|q| {
             crate::access_method::hnswsq::utils::sq8_query_state(
@@ -87,29 +78,28 @@ unsafe fn get_scan_items(state: &mut ScanState, index: pg_sys::Relation) -> Vec<
         .flatten();
 
     let ef = (HNSW_EF_SEARCH.get() as usize).max(1);
-    let (w, m) = region_candidates(
-        index,
-        state.base,
-        &state.support,
-        q,
-        ef,
-        &mut state.visited,
-        &mut state.scratch,
-        state.qstate.as_ref(),
-        &mut state.tuples,
-    );
+    // AV-28a: switch into `state.tmp_ctx` during search so any transient PG
+    // memory allocations live in the per-scan resettable context rather than
+    // leaking into `ExecutorState` across nested-loop `amrescan` calls.
+    let mut tmp_ctx = unsafe { PgMemoryContexts::For(state.tmp_ctx.value()) };
+    let (w, m) = tmp_ctx.switch_to(|_| {
+        region_candidates(
+            index,
+            state.base,
+            &state.support,
+            q,
+            ef,
+            &mut state.visited,
+            &mut state.scratch,
+            state.qstate.as_ref(),
+            &mut state.tuples,
+        )
+    });
     state.m = m;
     w
 }
 
-/// One-shot materialized search over an hnswsq region (the standalone AM's
-/// whole index, or an embedded AgentVec HOT segment at `base`): layered
-/// descent (ef = 1) then the layer-0 search with `ef`.
-///
-/// Returns the candidates in furthest-first order (drain from the back),
-/// with their encoded values materialized in `scratch`'s arena, and the
-/// region's `m`.  [`emit_candidate`] turns each result into the value the
-/// scan would publish.
+/// One-shot materialized search over an hnswsq region.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn region_candidates(
     index: pg_sys::Relation,
@@ -124,7 +114,6 @@ pub unsafe fn region_candidates(
 ) -> (Vec<SearchCandidate>, usize) {
     let load_vec = scan_load_vec(support.precision);
 
-    // Get m and entry point
     let mut m = 0usize;
     let mut entry = None;
     get_meta_page_info(index, base, Some(&mut m), Some(&mut entry));
@@ -133,13 +122,10 @@ pub unsafe fn region_candidates(
         return (Vec::new(), m);
     };
 
-    // The entry element must outlive the search results (the candidates in
-    // `w` reference it until the caller drains them), so it lives in the
-    // caller's element arena like every other materialized element.
     let entry_ptr = scratch.elements.alloc();
     std::ptr::copy_nonoverlapping(&*entry, entry_ptr, 1);
 
-    let mut ep = vec![entry_candidate(
+    let mut ep = vec![entry_candidate_with_arena(
         std::ptr::null_mut(),
         entry_ptr,
         q,
@@ -147,11 +133,10 @@ pub unsafe fn region_candidates(
         support,
         load_vec,
         qstate,
+        Some(&mut scratch.vectors),
     )];
     let entry_level = (*entry_ptr).level as usize;
 
-    // Descent: the scratch elements persist (admitted candidates at upper
-    // layers become entry points below), like pgvector's tmpCtx.
     for lc in (1..=entry_level).rev() {
         let w = search_layer(
             std::ptr::null_mut(),
@@ -203,6 +188,9 @@ unsafe fn resume_scan_items(
     state: &mut ScanState,
     index: pg_sys::Relation,
 ) -> Vec<SearchCandidate> {
+    if state.q.is_empty() {
+        return Vec::new();
+    }
     let load_vec = scan_load_vec(state.support.precision);
     let batch_size = (HNSW_EF_SEARCH.get() as usize).max(1);
 
@@ -217,57 +205,48 @@ unsafe fn resume_scan_items(
         return Vec::new();
     }
 
-    let q = if state.q.is_empty() {
-        None
-    } else {
-        Some(state.q.as_slice())
-    };
+    let q = Some(state.q.as_slice());
+    let mut tmp_ctx = unsafe { PgMemoryContexts::For(state.tmp_ctx.value()) };
     let discarded = state
         .discarded
         .as_mut()
         .expect("iterative scan owns its heap");
-    search_layer(
-        std::ptr::null_mut(),
-        Some(index),
-        &state.support,
-        state.m,
-        q,
-        &ep,
-        batch_size,
-        0,
-        load_vec,
-        None,
-        &mut state.visited,
-        Some(discarded),
-        false,
-        Some(&mut state.tuples),
-        &mut state.scratch,
-        state.qstate.as_ref(),
-    )
+    tmp_ctx.switch_to(|_| {
+        search_layer(
+            std::ptr::null_mut(),
+            Some(index),
+            &state.support,
+            state.m,
+            q,
+            &ep,
+            batch_size,
+            0,
+            load_vec,
+            None,
+            &mut state.visited,
+            Some(discarded),
+            false,
+            Some(&mut state.tuples),
+            &mut state.scratch,
+            state.qstate.as_ref(),
+        )
+    })
 }
 
-/// The approximate memory an iterative scan's state occupies (pgvector reads
-/// `MemoryContextMemAllocated`; ours lives in Rust scratch buffers).
+/// The approximate memory an iterative scan's state occupies.
 fn scan_memory(state: &ScanState) -> usize {
-    let vec_bytes = state.support.codec.vector_bytes();
-    state.scratch.elements.len() * (std::mem::size_of::<Element>() + vec_bytes)
+    state.scratch.elements.len() * std::mem::size_of::<Element>()
+        + state.scratch.vectors.bytes_used()
         + state.scratch.tids.capacity() * std::mem::size_of::<pg_sys::ItemPointerData>()
         + state.visited.capacity_bytes()
 }
 
-/// The emitted order-by value: the exact operator value for `plain`, a
-/// provable lower bound for the quantized layouts (see the module docs and
-/// the old engine's scan for the error-bound derivation).
+/// The emitted order-by value.
 unsafe fn emit_distance(state: &ScanState, sc: &SearchCandidate) -> f64 {
     emit_candidate(&state.support, &state.q, state.norm_q, sc)
 }
 
-/// The value a scan publishes for one materialized candidate: the exact
-/// operator value for the `plain` layout, and a provable per-element lower
-/// bound in the operator's units for the quantized layouts (`clamped`
-/// elements emit -infinity).  This is the single source of the emission
-/// contract for both the `hnswsq` AM scan and AgentVec's merged scan over an
-/// embedded HOT segment.
+/// The value a scan publishes for one materialized candidate.
 pub unsafe fn emit_candidate(
     support: &Support,
     q: &[f32],
@@ -279,15 +258,12 @@ pub unsafe fn emit_candidate(
     let vec_bytes = support.codec.vector_bytes();
 
     if support.precision == HnswPrecision::Plain {
-        // Lossless layout: the stored distance IS the operator's value (L2
-        // additionally applies the sqrt the operator applies).
         return match support.dist_type {
             DistanceType::L2 => (sc.distance.max(0.0)).sqrt() as f64,
             _ => sc.distance as f64,
         };
     }
 
-    // Quantized: per-element error bound, in the operator's units.
     let value = get_value(base, element, vec_bytes);
     let mut decoded = vec![0.0f32; support.codec.dim()];
     support.codec.decode_into(value, decoded.as_mut_slice());
@@ -303,11 +279,6 @@ pub unsafe fn emit_candidate(
     let e = rel_err * rel_margin * norm_v + sq_error_norm;
     let slack = 1e-4 * (1.0 + norm_q * norm_v);
 
-    // The search distance may come from an integer-distance form
-    // (hnswsq.sq8_distance) whose quantity differs from the operator's
-    // distance over the decoded vector; the lower-bound proof below needs
-    // the true decoded distance, so recompute it per emitted tuple (a scan
-    // emits only ~LIMIT tuples — cheap).
     let d = match support.dist_type {
         DistanceType::L2 => {
             let mut acc = 0.0f32;
@@ -334,9 +305,6 @@ pub unsafe fn emit_candidate(
     };
 
     if (*element).clamped != 0 {
-        // Encoding saturated components: no finite lower bound is provable.
-        // An ultra-conservative value keeps the executor's cmp check valid;
-        // its reorder queue restores the exact ordering.
         return f64::NEG_INFINITY;
     }
 
@@ -374,7 +342,6 @@ pub unsafe extern "C-unwind" fn ambeginscan(
         *orderbynulls.add(i) = true;
     }
 
-    // max memory: work_mem * multiplier, +256 bytes to fill the last block
     let max_memory =
         ((pg_sys::work_mem as f64) * HNSW_SCAN_MEM_MULTIPLIER * 1024.0 + 256.0) as usize;
 
@@ -384,9 +351,6 @@ pub unsafe extern "C-unwind" fn ambeginscan(
         base: HNSW_STANDALONE_BASE,
         first: true,
         w: Vec::new(),
-        // Sized for the worst-case ef (1000) like pgvector's
-        // InitVisited(ef * m * 2): a too-small table rehashes per grow and
-        // the rehash churn dominates the per-query cost.
         visited: Visited::new(1000 * m * 2),
         discarded: None,
         q: Vec::new(),
@@ -422,21 +386,21 @@ pub unsafe extern "C-unwind" fn amrescan(
     state.discarded = None;
     state.tuples = 0;
     state.previous_distance = f64::NEG_INFINITY;
-    // Rewind, not release: a rescan (nested-loop joins rescan once per outer
-    // row) reuses the arena's first chunk instead of reallocating it.  Every
-    // pointer handed out by the previous run died with `w`/`visited` above.
-    state.scratch.elements.reset();
+    // AV-28a: rewind both ElementArena and ByteArena + reset tmp_ctx.
+    state.scratch.reset();
     pg_sys::MemoryContextReset(state.tmp_ctx.value());
 
-    // Extract the query vector (NULL/absent → empty → no results).
+    // Extract the query vector (NULL/absent → empty → no results, `AV-20`).
     state.q.clear();
     if norderbys > 0 && !orderbys.is_null() {
         let orderby = &*orderbys;
-        if !orderby.sk_argument.is_null() {
+        let is_null = (orderby.sk_flags & (pg_sys::SK_ISNULL as i32)) != 0;
+        if !is_null && !orderby.sk_argument.is_null() {
             let detoasted = pg_sys::pg_detoast_datum_copy(orderby.sk_argument.cast_mut_ptr());
             let pg_vec = detoasted.cast::<PgVectorInternal>();
             state.q.extend_from_slice((*pg_vec).to_slice());
             pg_sys::pfree(detoasted.cast());
+            validate_vector_slice(&state.q, state.support.codec.dim(), "hnswsq");
             if state.support.dist_type == DistanceType::Cosine {
                 preprocess_cosine(&mut state.q);
             }
@@ -457,18 +421,17 @@ pub unsafe extern "C-unwind" fn amgettuple(
     let index = (*scan).indexRelation;
 
     if state.first {
-        // Safety check
         if (*scan).orderByData.is_null() {
             error!("cannot scan hnswsq index without order");
         }
-        // Requires MVCC-compliant snapshot (not able to maintain a pin)
-        // IsMVCCSnapshot: snapshot_type == SNAPSHOT_MVCC.
-        if (*(*scan).xs_snapshot).snapshot_type != pg_sys::SnapshotType::SNAPSHOT_MVCC {
+        if !crate::util::ports::is_mvcc_snapshot((*scan).xs_snapshot) {
             error!("non-MVCC snapshots are not supported with hnswsq");
         }
+        if state.q.is_empty() {
+            state.first = false;
+            return false;
+        }
 
-        // A shared lock lets vacuum ensure no in-flight scans before marking
-        // tuples deleted.
         pg_sys::LockPage(
             index,
             scan_lock_page(state.base),
@@ -481,7 +444,6 @@ pub unsafe extern "C-unwind" fn amgettuple(
             pg_sys::ShareLock as pg_sys::LOCKMODE,
         );
 
-        // The iterative scan owns its discarded heap from the start.
         if HNSW_ITERATIVE_SCAN.get().as_i32() != ITERATIVE_SCAN_OFF {
             if state.discarded.is_none() {
                 state.discarded = Some(CandidateHeap::new());
@@ -502,12 +464,10 @@ pub unsafe extern "C-unwind" fn amgettuple(
             if iterative == ITERATIVE_SCAN_OFF {
                 break;
             }
-            // Empty index
             if state.discarded.is_none() {
                 break;
             }
 
-            // Reached max number of tuples or memory limit
             let mem = scan_memory(state);
             if state.tuples >= HNSW_MAX_SCAN_TUPLES.get() as i64 && HNSW_MAX_SCAN_TUPLES.get() >= 0
                 || mem > state.max_memory
@@ -520,13 +480,9 @@ pub unsafe extern "C-unwind" fn amgettuple(
                 if empty {
                     break;
                 }
-                // Return remaining tuples
                 let sc = state.discarded.as_mut().unwrap().pop().unwrap().0;
                 state.w.push(sc);
             } else {
-                // Locking ensures when neighbors are read, the elements they
-                // reference will not be deleted (and replaced) during the
-                // iteration.
                 pg_sys::LockPage(
                     index,
                     scan_lock_page(state.base),
@@ -549,7 +505,6 @@ pub unsafe extern "C-unwind" fn amgettuple(
         sc = *sc_ref;
         element = crate::access_method::hnswsq::ptr::access::<Element>(base, sc.element);
 
-        // Move to next element if no valid heap TIDs
         if (*element).heaptid_set == 0 {
             state.w.pop();
             continue;
@@ -570,8 +525,6 @@ pub unsafe extern "C-unwind" fn amgettuple(
         (*scan).xs_heaptid = heaptid;
         (*scan).xs_recheck = false;
         (*scan).xs_recheckorderby = state.recheck_orderby;
-        // pgvector's distance operators return float8: the orderbyval datum
-        // MUST be a double (raw f32 bits would be a garbage f64).
         *state.orderbyvals = pg_sys::Datum::from(emitted.to_bits() as usize);
         *state.orderbynulls = false;
         (*scan).xs_orderbyvals = state.orderbyvals;

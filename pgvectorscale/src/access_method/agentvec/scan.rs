@@ -4,22 +4,9 @@
 //! immutable afterwards — the design's lock-avoidance rule (§19): the
 //! activated segment list and the candidates derived from it never consult
 //! live mutable state again during execution.
-//!
-//! Phase 1 search is the exact `FLAT` executor:
-//!
-//! ```text
-//! directory (immutable item) → searchable segments
-//!      → per segment: frozen runs + active chain
-//!           → exact distance per live entry
-//!                → bounded top-N (or exhaustive) → distance order
-//! ```
-//!
-//! Because the distances are exact and identical to what the ORDER BY
-//! operator computes, `xs_recheckorderby` stays false: the executor can trust
-//! the order we return and stop as soon as the query's LIMIT is satisfied.
 
 use std::cmp::{Ordering, Reverse};
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashSet};
 use std::sync::Arc;
 
 use pgrx::*;
@@ -28,8 +15,10 @@ use crate::access_method::agentvec::directory::{
     AgentVecSegmentHeader, SegmentAlgorithm, SegmentOwnership,
 };
 use crate::access_method::agentvec::flat;
-use crate::access_method::agentvec::meta_page::AgentVecMetaPage;
-use crate::access_method::agentvec::options::{TSVAgentVecOptions, BOUND_SIGMA};
+use crate::access_method::agentvec::meta_page::{advisory_keys, AgentVecMetaPage};
+use crate::access_method::agentvec::options::{
+    TSVAgentVecOptions, BOUND_SIGMA, CENTROID_CACHE_MB, MAX_SCAN_CANDIDATES,
+};
 use crate::access_method::agentvec::router;
 use crate::access_method::distance::{preprocess_cosine, DistanceType};
 use crate::access_method::hnswsq::options::{HNSW_EF_SEARCH, HNSW_SQ8_DISTANCE};
@@ -37,32 +26,60 @@ use crate::access_method::hnswsq::quantize::HnswPrecision;
 use crate::access_method::hnswsq::types::Element;
 use crate::access_method::hnswsq::utils;
 use crate::access_method::ivf::centroid_page::IvfCentroidPage;
-use crate::access_method::pg_vector::PgVectorInternal;
+use crate::access_method::pg_vector::{validate_vector_slice, PgVectorInternal};
+use crate::util::buffer::AdvisoryLockGuard;
+use crate::util::ports::{is_mvcc_snapshot, pgstat_count_index_scan};
 use crate::util::ItemPointer;
 
-/// Maximum number of immutable `IvfCentroidPage`s cached per backend.
-const CENTROID_CACHE_CAPACITY: usize = 64;
+/// Hard upper bound on distinct `IvfCentroidPage` entries in the backend cache.
+const MAX_CENTROID_CACHE_ENTRIES: usize = 256;
+
+/// Cache key: `(index_oid, rel_file_number, segment_id, centroid_pointer)` so
+/// `REINDEX`/`TRUNCATE` (`rel_file_number` change) and block reclamation
+/// (`segment_id` monotonic) can never collide (`AV-28c`).
+type CentroidCacheKey = (pg_sys::Oid, pg_sys::RelFileNumber, u64, ItemPointer);
+
+struct CentroidCacheState {
+    entries: Vec<(CentroidCacheKey, Arc<IvfCentroidPage>, usize)>,
+    total_bytes: usize,
+}
+
+impl CentroidCacheState {
+    const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            total_bytes: 0,
+        }
+    }
+}
 
 thread_local! {
-    /// Backend-local bounded LRU cache of immutable `IvfCentroidPage`s, keyed
-    /// by `(index_rel_oid, centroid_pointer)`.  Each IVF segment allocates a
-    /// fresh `centroid_pointer` on creation and never mutates it, so the key
-    /// is sound without invalidation.
-    static CENTROID_CACHE: std::cell::RefCell<Vec<((pg_sys::Oid, ItemPointer), Arc<IvfCentroidPage>)>> =
-        const { std::cell::RefCell::new(Vec::new()) };
+    /// Backend-local byte-bounded LRU cache of immutable `IvfCentroidPage`s
+    /// (`AV-28c`).
+    static CENTROID_CACHE: std::cell::RefCell<CentroidCacheState> =
+        const { std::cell::RefCell::new(CentroidCacheState::new()) };
 }
 
 unsafe fn load_centroids_cached(
     index: &PgRelation,
+    segment_id: u64,
     centroid_pointer: ItemPointer,
 ) -> Arc<IvfCentroidPage> {
-    let key = (index.oid(), centroid_pointer);
+    let rel_number = (*index.as_ptr()).rd_locator.relNumber;
+    let key: CentroidCacheKey = (index.oid(), rel_number, segment_id, centroid_pointer);
+    let max_bytes = (CENTROID_CACHE_MB.get().max(1) as usize).saturating_mul(1024 * 1024);
+
     if let Some(hit) = CENTROID_CACHE.with(|cell| {
-        let mut cache = cell.borrow_mut();
-        if let Some(pos) = cache.iter().position(|(k, _)| *k == key) {
-            let entry = cache.remove(pos);
+        let mut state = cell.borrow_mut();
+        // Trim immediately if the user lowered `agentvec.centroid_cache_mb`.
+        while state.total_bytes > max_bytes && !state.entries.is_empty() {
+            let removed = state.entries.remove(0);
+            state.total_bytes = state.total_bytes.saturating_sub(removed.2);
+        }
+        if let Some(pos) = state.entries.iter().position(|(k, _, _)| *k == key) {
+            let entry = state.entries.remove(pos);
             let arc = Arc::clone(&entry.1);
-            cache.push(entry);
+            state.entries.push(entry);
             Some(arc)
         } else {
             None
@@ -70,23 +87,56 @@ unsafe fn load_centroids_cached(
     }) {
         return hit;
     }
+
     let loaded = Arc::new(IvfCentroidPage::load(index, centroid_pointer));
-    CENTROID_CACHE.with(|cell| {
-        let mut cache = cell.borrow_mut();
-        if cache.len() >= CENTROID_CACHE_CAPACITY {
-            cache.remove(0);
-        }
-        cache.push((key, Arc::clone(&loaded)));
-    });
+    let entry_bytes = loaded.heap_bytes();
+    if entry_bytes <= max_bytes {
+        CENTROID_CACHE.with(|cell| {
+            let mut state = cell.borrow_mut();
+            while (!state.entries.is_empty() && state.total_bytes + entry_bytes > max_bytes)
+                || state.entries.len() >= MAX_CENTROID_CACHE_ENTRIES
+            {
+                let removed = state.entries.remove(0);
+                state.total_bytes = state.total_bytes.saturating_sub(removed.2);
+            }
+            state.total_bytes = state.total_bytes.saturating_add(entry_bytes);
+            state.entries.push((key, Arc::clone(&loaded), entry_bytes));
+        });
+    }
     loaded
 }
 
+/// Derive the global scan candidate cap from `agentvec.max_scan_candidates` or
+/// `work_mem` (`AV-28b`) so multi-million-row IVF probes stay strictly bounded.
+#[inline]
+fn max_scan_candidates_budget() -> usize {
+    let guc = MAX_SCAN_CANDIDATES.get();
+    if guc > 0 {
+        return guc as usize;
+    }
+    let work_mem_kib = unsafe { pg_sys::work_mem.max(64) as usize };
+    let work_mem_bytes = work_mem_kib.saturating_mul(1024);
+    // Use at most 50% of `work_mem` for `DistTid` candidate heaps (~32 B/entry
+    // including allocator slack), clamped to [4_096, 2_000_000].
+    ((work_mem_bytes / 2) / 32).clamp(4_096, 2_000_000)
+}
+
+#[inline]
+fn push_bounded_candidate(heap: &mut BinaryHeap<DistTid>, cand: DistTid, cap: usize) {
+    if cap == 0 {
+        return;
+    }
+    if heap.len() < cap {
+        heap.push(cand);
+    } else if let Some(worst) = heap.peek() {
+        if cand < *worst {
+            heap.pop();
+            heap.push(cand);
+        }
+    }
+}
+
 /// A (distance, heap tid) candidate ordered by distance.
-///
-/// `exact` is false while the distance is still the segment's estimate (an IVF
-/// RaBitQ estimate, or a quantized HNSW value); the rerank replaces it with the
-/// heap vector's exact distance and sets the flag.  Everything a scan emits has
-/// been made exact, which is what lets it publish no orderby hint at all.
 #[derive(Clone, Copy, PartialEq)]
 struct DistTid {
     dist: f64,
@@ -104,28 +154,14 @@ impl PartialOrd for DistTid {
 
 impl Ord for DistTid {
     fn cmp(&self, other: &Self) -> Ordering {
-        // total_cmp gives a total order on f64 (including NaN and -infinity,
-        // which clamped HNSW elements emit); tie-break by tid so Ord stays
-        // consistent with the derived PartialEq/Eq.
         self.dist
             .total_cmp(&other.dist)
             .then_with(|| self.tid.cmp(&other.tid))
     }
 }
 
-/// How many candidates the scan reranks before re-checking the certificate.
-///
-/// Purely an I/O batch size: reranking a handful at a time keeps the physical
-/// (block, offset) ordering that turns the scattered heap fetches into one
-/// ascending sweep. It is *not* a recall knob — how many candidates are
-/// reranked is decided by the bound (see [`ScanCursor`]).
 const RERANK_BATCH: usize = 32;
 
-/// The candidates of one scan, ordered as a min-heap by their **lower bound**.
-///
-/// Using `BinaryHeap<Reverse<DistTid>>` built via `BinaryHeap::from(estimates)`
-/// gives $O(n)$ Floyd heapify instead of $O(n \log n)$ full sorting when the
-/// query terminates early after a small `LIMIT`.
 struct ScanCursor {
     /// Min-heap of un-reranked candidates in ascending lower-bound order.
     candidates: BinaryHeap<Reverse<DistTid>>,
@@ -135,13 +171,9 @@ struct ScanCursor {
 /// `agentvec_last_scan_stats()`.
 #[derive(Clone, Copy, Default)]
 pub struct ScanStats {
-    /// Candidates the estimate pass gathered.
     pub estimates: usize,
-    /// Exact distances the rerank computed (one heap fetch each).
     pub reranked: usize,
-    /// Tuples handed to the executor.
     pub emitted: usize,
-    /// Rerank batches.
     pub batches: usize,
 }
 
@@ -152,32 +184,25 @@ static mut LAST_SCAN_STATS: ScanStats = ScanStats {
     batches: 0,
 };
 
-/// Statistics of the last completed scan on this backend.
 pub(crate) unsafe fn last_scan_stats() -> ScanStats {
     LAST_SCAN_STATS
 }
 
 /// Scan state for AgentVec index scans.
 pub struct AgentVecScanState {
-    /// Exactly one order-by key is supported; empty means "no query".
     query: Vec<f32>,
-    /// Whether the scan was given non-order-by keys, which this AM does not
-    /// evaluate itself and therefore requires the executor to recheck.
+    has_query: bool,
     has_keys: bool,
-    /// The gathered candidates; built on the first `amgettuple`.
     cursor: Option<ScanCursor>,
-    /// Reranked candidates whose exact distance is already computed, ordered as
-    /// a min-heap by exact distance.
     pending: BinaryHeap<Reverse<DistTid>>,
+    /// Deduplicates identical `ItemPointer`s across overlapping/concurrently
+    /// migrating segments (`AV-21`).
+    emitted_tids: HashSet<ItemPointer>,
     stats: ScanStats,
     dim: usize,
     distance_type: DistanceType,
-    /// Reused by the rerank, so a scan allocates once, not once per candidate.
     vector: Vec<f32>,
-    /// Scan-lifetime heap vector reader whose tuple slot is allocated in
-    /// `scan_ctx` (captured at `ambeginscan`, outliving per-tuple resets).
     reader: Option<super::insert::HeapVectorReader>,
-    /// Per-query memory context active at `ambeginscan`.
     scan_ctx: pg_sys::MemoryContext,
 }
 
@@ -185,9 +210,11 @@ impl AgentVecScanState {
     fn new(scan_ctx: pg_sys::MemoryContext) -> Self {
         Self {
             query: Vec::new(),
+            has_query: false,
             has_keys: false,
             cursor: None,
             pending: BinaryHeap::new(),
+            emitted_tids: HashSet::new(),
             stats: ScanStats::default(),
             dim: 0,
             distance_type: DistanceType::L2,
@@ -198,23 +225,51 @@ impl AgentVecScanState {
     }
 
     fn reset(&mut self) {
+        self.has_query = false;
         self.cursor = None;
         self.pending.clear();
+        self.emitted_tids.clear();
         self.stats = ScanStats::default();
         self.reader = None;
     }
 }
 
-/// Extract a query vector from a `vector` datum, normalizing it for cosine
-/// (the stored vectors are normalized the same way).
-unsafe fn extract_query_vector(datum: pg_sys::Datum, distance_type: DistanceType) -> Vec<f32> {
-    let detoasted = pg_sys::pg_detoast_datum_copy(datum.cast_mut_ptr());
+/// Extract and validate a query vector from a `vector` datum (`AV-17`).
+unsafe fn extract_query_vector(
+    datum: pg_sys::Datum,
+    expected_dim: usize,
+    distance_type: DistanceType,
+) -> Vec<f32> {
+    let raw = datum.cast_mut_ptr::<pg_sys::varlena>();
+    let detoasted = pg_sys::pg_detoast_datum(raw);
     let pg_vec = detoasted.cast::<PgVectorInternal>();
-    let mut vector = (*pg_vec).to_slice().to_vec();
-    if detoasted != datum.cast_mut_ptr() {
+    let slice = (*pg_vec).to_slice();
+    let valid_dim = slice.len() == expected_dim;
+    let all_finite = valid_dim && slice.iter().all(|v| v.is_finite());
+    if !valid_dim || !all_finite {
+        let got_dim = slice.len();
+        if detoasted != raw {
+            pg_sys::pfree(detoasted.cast());
+        }
+        if !valid_dim {
+            pgrx::ereport!(
+                ERROR,
+                pgrx::pg_sys::errcodes::PgSqlErrorCode::ERRCODE_DATA_EXCEPTION,
+                format!("different vector dimensions: expected {expected_dim}, got {got_dim}")
+            );
+        } else {
+            pgrx::ereport!(
+                ERROR,
+                pgrx::pg_sys::errcodes::PgSqlErrorCode::ERRCODE_DATA_EXCEPTION,
+                "agentvec: query vector coordinates must be finite (NaN/Infinity not allowed)"
+            );
+        }
+    }
+    let mut vector = slice.to_vec();
+    if detoasted != raw {
         pg_sys::pfree(detoasted.cast());
     }
-
+    validate_vector_slice(&vector, expected_dim, "agentvec");
     if distance_type == DistanceType::Cosine {
         preprocess_cosine(&mut vector);
     }
@@ -252,34 +307,29 @@ pub unsafe extern "C-unwind" fn amrescan(
     state.reset();
     state.has_keys = nkeys > 0;
 
-    let index_rel = PgRelation::from_pg((*scan).indexRelation);
-    let meta = AgentVecMetaPage::fetch(&index_rel);
-
-    if norderbys > 0 && !orderbys.is_null() {
-        let orderby = &*orderbys;
-        if !orderby.sk_argument.is_null() {
-            state.query = extract_query_vector(orderby.sk_argument, meta.get_distance_type());
-            let expected_dim = meta.get_num_dimensions() as usize;
-            if state.query.len() != expected_dim {
-                error!("different vector dimensions");
-            }
-        }
-    }
-
     if norderbys > 1 {
         error!("agentvec: only one ORDER BY distance key is supported");
     }
+
+    let index_rel = PgRelation::from_pg((*scan).indexRelation);
+    let meta = AgentVecMetaPage::fetch(&index_rel);
+    let expected_dim = meta.get_num_dimensions() as usize;
+
+    if norderbys > 0 && !orderbys.is_null() {
+        let orderby = &*orderbys;
+        // AV-17 / AV-20: Honour `SK_ISNULL` (`ORDER BY v <-> NULL`) by returning
+        // an empty result set cleanly rather than dereferencing datum 0.
+        if (orderby.sk_flags & (pg_sys::SK_ISNULL as i32)) != 0 || orderby.sk_argument.is_null() {
+            state.query.clear();
+            state.has_query = false;
+            return;
+        }
+        state.query =
+            extract_query_vector(orderby.sk_argument, expected_dim, meta.get_distance_type());
+        state.has_query = true;
+    }
 }
 
-/// Convert a scan-internal distance to the ordering operator's units.
-///
-/// `distance_l2` returns the *squared* distance — it skips the square root
-/// because a caller that compares like-scaled values does not need it — while
-/// the `<->` operator (and therefore the executor's own recomputation, and
-/// `hnswsq`'s emission) returns the square root.  A scan that mixes segment
-/// types must not mix the two units: the sorted order would be wrong, which is
-/// what happened the moment HOT (`sqrt`) and reranked WARM (`squared`) values
-/// met in one merge.
 fn operator_units(distance_type: DistanceType, distance: f32) -> f64 {
     match distance_type {
         DistanceType::L2 => (distance.max(0.0) as f64).sqrt(),
@@ -287,18 +337,31 @@ fn operator_units(distance_type: DistanceType, distance: f32) -> f64 {
     }
 }
 
-/// Gather the candidates for the current scan keys: one snapshot of the
-/// directory, then per-algorithm execution.
-///
-/// Nothing here computes an exact distance.  `FLAT` segments and `plain` HNSW
-/// layouts carry exact values (they store the vector itself); every other
-/// candidate carries its segment's estimate and is reranked on demand by
-/// [`rerank_batch`].
+/// Gather candidates across all routed/HOT segments under a shared per-index
+/// advisory lock (`AV-19`), bounding candidate retention by `work_mem` /
+/// `agentvec.max_scan_candidates` (`AV-28b`) and isolating HNSW temporary
+/// allocations in a resettable child `MemoryContext` (`AV-28a`).
 unsafe fn begin_scan(scan: pg_sys::IndexScanDesc, state: &mut AgentVecScanState) {
+    // AV-20: Reject non-MVCC snapshots explicitly on an approximate ANN index.
+    if !(*scan).xs_snapshot.is_null() && !is_mvcc_snapshot((*scan).xs_snapshot) {
+        error!("non-MVCC snapshots are not supported in agentvec index scans");
+    }
+
     let index_rel = PgRelation::from_pg((*scan).indexRelation);
+    pgstat_count_index_scan((*scan).indexRelation, index_rel.clone());
+
+    // Hold the shared advisory lock across all index block reads in `begin_scan`
+    // (`rerank_batch` only touches heap blocks).  `amvacuumcleanup` acquires the
+    // exclusive advisory lock before reclaiming any retired segment blocks.
+    let (k1, k2) = advisory_keys(&index_rel);
+    let _read_guard = AdvisoryLockGuard::acquire_shared(k1, k2);
+
     let meta = AgentVecMetaPage::fetch(&index_rel);
     let options = TSVAgentVecOptions::from_relation(&index_rel);
-    let bound = options.get_search_candidates();
+    let per_seg_bound = options.get_search_candidates();
+    let global_cap = max_scan_candidates_budget();
+    let per_seg_cap = per_seg_bound.unwrap_or(global_cap).min(global_cap).max(1);
+
     let dim = meta.get_num_dimensions() as usize;
     let distance_type = meta.get_distance_type();
     let distance_fn = distance_type.get_distance_function();
@@ -310,10 +373,6 @@ unsafe fn begin_scan(scan: pg_sys::IndexScanDesc, state: &mut AgentVecScanState)
     state.vector = Vec::with_capacity(dim);
 
     let directory = meta.load_directory(&index_rel);
-    // The deterministic router (phase 3.5): navigate the centroid Vamana graph
-    // once per scan and activate only the top `router_top_m` owned IVF
-    // segments.  HOT/FLAT segments are always searched; external segments have
-    // no owned centroids and are activated as a whole.
     let routed = router::route(
         &index_rel,
         &state.query,
@@ -322,15 +381,13 @@ unsafe fn begin_scan(scan: pg_sys::IndexScanDesc, state: &mut AgentVecScanState)
         meta.get_router_base(),
     );
 
-    let mut estimates: Vec<Reverse<DistTid>> = Vec::new();
-    // `search_candidates` bounds one *segment's* contribution — that is what
-    // its reloption documents — so each segment fills a local list that is
-    // truncated before the merge.  The rerank width is a separate bound.
-    let mut segment_candidates: Vec<DistTid> = Vec::new();
+    let mut global_heap: BinaryHeap<DistTid> = BinaryHeap::new();
+    let mut segment_heap: BinaryHeap<DistTid> = BinaryHeap::new();
     let mut vector_scratch: Vec<f32> = Vec::with_capacity(dim);
+    let mut hnsw_tmp_ctx = pgrx::PgMemoryContexts::new("agentvec scan hnsw tmp context");
 
     for segment in directory.searchable() {
-        segment_candidates.clear();
+        segment_heap.clear();
         match segment.algorithm() {
             SegmentAlgorithm::Flat => {
                 let header = AgentVecSegmentHeader::load(&index_rel, segment.header);
@@ -347,79 +404,83 @@ unsafe fn begin_scan(scan: pg_sys::IndexScanDesc, state: &mut AgentVecScanState)
                             );
                         }
                         let dist = distance_fn(&state.query, &vector_scratch);
-                        segment_candidates.push(DistTid {
-                            dist: operator_units(distance_type, dist),
-                            tid: flat::decode_tid(bytes),
-                            exact: true,
-                        });
+                        push_bounded_candidate(
+                            &mut segment_heap,
+                            DistTid {
+                                dist: operator_units(distance_type, dist),
+                                tid: flat::decode_tid(bytes),
+                                exact: true,
+                            },
+                            per_seg_cap,
+                        );
                     });
                 }
             }
             SegmentAlgorithm::Hnsw => {
                 let base = segment.code_root.block_number;
                 let support = utils::init_support(index_rel.as_ptr(), base);
-                let q = if state.query.is_empty() {
-                    None
-                } else {
-                    Some(state.query.as_slice())
+                let q = Some(state.query.as_slice());
+                let ef = match per_seg_bound {
+                    Some(k) => k.min(global_cap),
+                    None => (HNSW_EF_SEARCH.get() as usize).max(1).min(global_cap),
                 };
-                let ef = match bound {
-                    Some(k) => k,
-                    None => (HNSW_EF_SEARCH.get() as usize).max(1),
-                };
-                // SQ8: quantize the query once per segment search (the same
-                // convention as the hnswsq AM scan).
                 let qstate = q
-                    .map(|q| utils::sq8_query_state(&support, q, HNSW_SQ8_DISTANCE.get()))
-                    .flatten();
+                    .and_then(|q| utils::sq8_query_state(&support, q, HNSW_SQ8_DISTANCE.get()));
 
                 let mut m = 0usize;
                 utils::get_meta_page_info(index_rel.as_ptr(), base, Some(&mut m), None);
                 let exact = support.precision == HnswPrecision::Plain;
                 let _scan_lock = router::RegionScanLockGuard::acquire(index_rel.as_ptr(), base);
-                router::with_region_search_scratch(m, |visited, scratch| {
-                    let mut tuples: i64 = 0;
-                    let (candidates, _m) = crate::access_method::hnswsq::scan::region_candidates(
-                        index_rel.as_ptr(),
-                        base,
-                        &support,
-                        q,
-                        ef,
-                        visited,
-                        scratch,
-                        qstate.as_ref(),
-                        &mut tuples,
-                    );
-                    // The search returns furthest-first; drain from the back so
-                    // candidates enter the merge in ascending bound order.
-                    for sc in candidates.into_iter().rev() {
-                        let element = crate::access_method::hnswsq::ptr::access::<Element>(
-                            std::ptr::null_mut(),
-                            sc.element,
-                        );
-                        if (*element).deleted != 0
-                            || (*element).heaptid_set == 0
-                            || !pgrx::itemptr::item_pointer_is_valid(&(*element).heaptid)
-                        {
-                            continue;
+                // AV-28a: Run HNSW region search inside a resettable temporary
+                // context so `ExecutorState` never leaks per-rescan `palloc`s
+                // across Nested Loop `LATERAL` queries.
+                hnsw_tmp_ctx.switch_to(|_| {
+                    router::with_region_search_scratch(m, |visited, scratch| {
+                        let mut tuples: i64 = 0;
+                        let (candidates, _m) =
+                            crate::access_method::hnswsq::scan::region_candidates(
+                                index_rel.as_ptr(),
+                                base,
+                                &support,
+                                q,
+                                ef,
+                                visited,
+                                scratch,
+                                qstate.as_ref(),
+                                &mut tuples,
+                            );
+                        for sc in candidates.into_iter().rev() {
+                            let element = crate::access_method::hnswsq::ptr::access::<Element>(
+                                std::ptr::null_mut(),
+                                sc.element,
+                            );
+                            if (*element).deleted != 0
+                                || (*element).heaptid_set == 0
+                                || !pgrx::itemptr::item_pointer_is_valid(&(*element).heaptid)
+                            {
+                                continue;
+                            }
+                            let dist = crate::access_method::hnswsq::scan::emit_candidate(
+                                &support,
+                                &state.query,
+                                norm_q,
+                                &sc,
+                            );
+                            push_bounded_candidate(
+                                &mut segment_heap,
+                                DistTid {
+                                    dist,
+                                    tid: ItemPointer::with_item_pointer_data((*element).heaptid),
+                                    exact,
+                                },
+                                per_seg_cap,
+                            );
                         }
-                        let dist = crate::access_method::hnswsq::scan::emit_candidate(
-                            &support,
-                            &state.query,
-                            norm_q,
-                            &sc,
-                        );
-                        segment_candidates.push(DistTid {
-                            dist,
-                            tid: ItemPointer::with_item_pointer_data((*element).heaptid),
-                            exact,
-                        });
-                    }
+                    });
                 });
+                pg_sys::MemoryContextReset(hnsw_tmp_ctx.value());
             }
             SegmentAlgorithm::IvfRaBitQ => {
-                // The router may have deactivated this segment: `route`
-                // returns None (search all) when it cannot decide.
                 if segment.ownership() == SegmentOwnership::Owned {
                     if let Some(active) = &routed {
                         if !active.contains(&segment.segment_id) {
@@ -427,16 +488,14 @@ unsafe fn begin_scan(scan: pg_sys::IndexScanDesc, state: &mut AgentVecScanState)
                         }
                     }
                 }
-                // The immutable IVF payload: the same composition the ivf AM
-                // scan performs, over the embedded region's meta/centroids/
-                // list directory.
                 let base = segment.code_root.block_number;
                 let ivf_meta =
                     crate::access_method::ivf::meta_page::IvfMetaPage::fetch(&index_rel, base);
                 let Some(centroid_pointer) = ivf_meta.get_centroids_pointer() else {
                     continue;
                 };
-                let centroid_page = load_centroids_cached(&index_rel, centroid_pointer);
+                let centroid_page =
+                    load_centroids_cached(&index_rel, segment.segment_id, centroid_pointer);
                 if centroid_page.centroids.is_empty() {
                     continue;
                 }
@@ -450,9 +509,6 @@ unsafe fn begin_scan(scan: pg_sys::IndexScanDesc, state: &mut AgentVecScanState)
                     );
 
                 let probes = options.get_ivf_probes() as usize;
-                // Lists with no entries rank behind populated ones, so the
-                // probe set can never be all-empty (a valid plan over a
-                // populated segment otherwise returns zero rows with no error).
                 let live = list_directory.live_lists(&index_rel, probes);
                 let nearest = crate::access_method::ivf::simd::find_probe_lists(
                     &state.query,
@@ -461,9 +517,6 @@ unsafe fn begin_scan(scan: pg_sys::IndexScanDesc, state: &mut AgentVecScanState)
                     probes,
                     &live,
                 );
-                // Calibrated lower-bound stream from `ivf::scan` using
-                // `agentvec.bound_sigma` (AV-01 Option A) and metric-correct
-                // Cosine/InnerProduct handling (AV-02).
                 crate::access_method::ivf::scan::for_each_candidate(
                     &index_rel,
                     &ivf_meta,
@@ -473,29 +526,29 @@ unsafe fn begin_scan(scan: pg_sys::IndexScanDesc, state: &mut AgentVecScanState)
                     &nearest,
                     bound_sigma,
                     |dist, tid| {
-                        segment_candidates.push(DistTid {
-                            dist: operator_units(distance_type, dist),
-                            tid,
-                            exact: false,
-                        });
+                        push_bounded_candidate(
+                            &mut segment_heap,
+                            DistTid {
+                                dist: operator_units(distance_type, dist),
+                                tid,
+                                exact: false,
+                            },
+                            per_seg_cap,
+                        );
                         true
                     },
                 );
             }
         }
-        if let Some(k) = bound {
-            if segment_candidates.len() > k {
-                segment_candidates.sort_unstable_by(|a, b| {
-                    a.dist.total_cmp(&b.dist).then_with(|| a.tid.cmp(&b.tid))
-                });
-                segment_candidates.truncate(k);
-            }
+        for cand in segment_heap.drain() {
+            push_bounded_candidate(&mut global_heap, cand, global_cap);
         }
-        estimates.extend(segment_candidates.drain(..).map(Reverse));
     }
+    drop(hnsw_tmp_ctx);
 
+    let estimates: Vec<Reverse<DistTid>> =
+        global_heap.into_vec().into_iter().map(Reverse).collect();
     let num_estimates = estimates.len();
-    // O(n) Floyd heapify instead of O(n log n) full sort.
     let heap = BinaryHeap::from(estimates);
 
     state.stats = ScanStats {
@@ -506,14 +559,6 @@ unsafe fn begin_scan(scan: pg_sys::IndexScanDesc, state: &mut AgentVecScanState)
 }
 
 /// Rerank the next [`RERANK_BATCH`] candidates into the emission buffer.
-///
-/// Candidates that already carry an exact distance (`FLAT`, `plain` HNSW) skip
-/// the heap entirely; the rest are fetched in physical order, which is why the
-/// batch exists at all — it turns the scattered fetches into one ascending
-/// sweep without weakening the certificate, since the bound check is per
-/// candidate and happens after every batch.
-///
-/// Returns false when the candidate list is exhausted.
 unsafe fn rerank_batch(scan: pg_sys::IndexScanDesc, state: &mut AgentVecScanState) -> bool {
     let Some(cursor) = state.cursor.as_mut() else {
         return false;
@@ -522,12 +567,20 @@ unsafe fn rerank_batch(scan: pg_sys::IndexScanDesc, state: &mut AgentVecScanStat
         return false;
     }
     let mut batch: Vec<DistTid> = Vec::with_capacity(RERANK_BATCH);
-    for _ in 0..RERANK_BATCH {
+    while batch.len() < RERANK_BATCH {
         if let Some(Reverse(cand)) = cursor.candidates.pop() {
+            // AV-21: Skip candidates whose heap TID has already been emitted
+            // earlier in this scan.
+            if state.emitted_tids.contains(&cand.tid) {
+                continue;
+            }
             batch.push(cand);
         } else {
             break;
         }
+    }
+    if batch.is_empty() {
+        return !cursor.candidates.is_empty();
     }
     state.stats.batches += 1;
 
@@ -535,23 +588,15 @@ unsafe fn rerank_batch(scan: pg_sys::IndexScanDesc, state: &mut AgentVecScanStat
     batch.retain(|c| c.exact);
 
     if !fetched.is_empty() {
-        // Lazily initialize a scan-lifetime `HeapVectorReader` inside
-        // `state.scan_ctx` (captured at `ambeginscan`) so its tuple slot
-        // survives per-tuple memory context resets across `amgettuple` calls
-        // without paying `table_open`/`table_close` per batch.
         if state.reader.is_none() {
             let index_rel = PgRelation::from_pg((*scan).indexRelation);
             let old_ctx = pg_sys::MemoryContextSwitchTo(state.scan_ctx);
-            let r = if !(*scan).heapRelation.is_null() {
-                super::insert::HeapVectorReader::from_heap_rel(
-                    (*scan).heapRelation,
-                    &index_rel,
-                    state.dim,
-                    state.distance_type,
-                )
-            } else {
-                super::insert::HeapVectorReader::new(&index_rel, state.dim, state.distance_type)
-            };
+            let r = super::insert::HeapVectorReader::from_scan(
+                scan,
+                &index_rel,
+                state.dim,
+                state.distance_type,
+            );
             pg_sys::MemoryContextSwitchTo(old_ctx);
             state.reader = Some(r);
         }
@@ -589,8 +634,6 @@ unsafe fn rerank_batch(scan: pg_sys::IndexScanDesc, state: &mut AgentVecScanStat
     true
 }
 
-/// Distance below which no un-reranked candidate can be, or infinity when the
-/// candidate list is exhausted (every candidate is then known exactly).
 fn frontier(cursor: &ScanCursor) -> f64 {
     match cursor.candidates.peek() {
         Some(Reverse(next)) => next.dist,
@@ -606,20 +649,13 @@ pub unsafe extern "C-unwind" fn amgettuple(
 ) -> bool {
     let state = &mut *((*scan).opaque as *mut AgentVecScanState);
 
-    if state.query.is_empty() {
-        // No ORDER BY key: this AM cannot produce an ordered candidate stream,
-        // and an unordered one would silently undercount.
+    if !state.has_query || state.query.is_empty() {
         return false;
     }
     if state.cursor.is_none() {
         begin_scan(scan, state);
     }
 
-    // Emit the smallest reranked candidate as soon as nothing un-reranked can
-    // beat it: every candidate still in lower-bound order has a true distance
-    // of at least `frontier`, so a pending distance below it is final.  Until
-    // that holds, rerank another batch — and when the candidate list runs out
-    // the frontier is infinite, so the remaining exact values flush in order.
     loop {
         let frontier = match state.cursor.as_ref() {
             Some(cursor) => frontier(cursor),
@@ -628,6 +664,10 @@ pub unsafe extern "C-unwind" fn amgettuple(
         if let Some(&Reverse(head)) = state.pending.peek() {
             if head.dist <= frontier {
                 state.pending.pop();
+                // AV-21: Guard against duplicate TID emission across segments.
+                if !state.emitted_tids.insert(head.tid) {
+                    continue;
+                }
                 state.stats.emitted += 1;
                 LAST_SCAN_STATS = state.stats;
                 return emit(scan, state, head);
@@ -642,29 +682,18 @@ pub unsafe extern "C-unwind" fn amgettuple(
             LAST_SCAN_STATS = state.stats;
             return false;
         }
-        if !rerank_batch(scan, state) {
-            // Candidates exhausted: `frontier` is infinite now, so the next
-            // iteration flushes what is pending, or reports the end.
-            if state.pending.is_empty() {
-                LAST_SCAN_STATS = state.stats;
-                return false;
-            }
+        if !rerank_batch(scan, state) && state.pending.is_empty() {
+            LAST_SCAN_STATS = state.stats;
+            return false;
         }
     }
 }
 
-/// Publish one certified tuple to the executor.
 unsafe fn emit(scan: pg_sys::IndexScanDesc, state: &AgentVecScanState, cand: DistTid) -> bool {
     let mut tid_data = pg_sys::ItemPointerData::default();
     cand.tid.to_item_pointer_data(&mut tid_data);
     (*scan).xs_heaptid = tid_data;
-    // This AM evaluates no index quals of its own: anything the planner passed
-    // as a scan key must be rechecked against the heap tuple.
     (*scan).xs_recheck = state.has_keys;
-    // The distance is exact and the stream is non-decreasing, and the bound is
-    // what proves it, so no orderby hint is published: the executor skips
-    // `EvalOrderByExpressions`, its reorder queue and its own heap fetch, and
-    // LIMIT terminates the scan.
     (*scan).xs_recheckorderby = false;
     (*scan).xs_orderbyvals = std::ptr::null_mut();
     (*scan).xs_orderbynulls = std::ptr::null_mut();
@@ -676,8 +705,6 @@ unsafe fn emit(scan: pg_sys::IndexScanDesc, state: &AgentVecScanState, cand: Dis
 pub unsafe extern "C-unwind" fn amendscan(scan: pg_sys::IndexScanDesc) {
     let state = (*scan).opaque as *mut AgentVecScanState;
     if !state.is_null() {
-        // Run the Rust destructor first: pfree only releases the palloc'd
-        // struct, it does not drop the `Vec` buffers inside it.
         std::ptr::drop_in_place(state);
         pg_sys::pfree(state as *mut std::os::raw::c_void);
         (*scan).opaque = std::ptr::null_mut();

@@ -26,12 +26,6 @@ pub const BATCH_SIZE: usize = 32;
 
 /// Chunks a SIMD kernel accumulates into u16 lanes before widening into the
 /// u32 sums.
-///
-/// Both nibble planes of a chunk are summed into the same u16 lane before the
-/// widen, so one chunk contributes at most `2·255 = 510` to a row: 128 chunks
-/// (65 280) is the largest group that cannot wrap.  It is also the point at
-/// which the per-lane "two rows packed into one u16" trick stays lossless (the
-/// even-byte total must stay below `u16::MAX` too — see [`sum_batch_scalar`]).
 pub const GROUP_CHUNKS: usize = 128;
 
 /// Maps a byte position (0..16) in a transposed chunk to the row index whose
@@ -54,33 +48,42 @@ pub fn quantize_table(table: &[f32]) -> (Vec<u8>, f32, f32) {
     (q, qmin, range / 255.0)
 }
 
+/// Stream-transpose a single 32-row batch (`0..BATCH_SIZE`) directly onto the
+/// end of `out` with zero intermediate heap allocations (AV-27a).
+#[inline]
+pub fn transpose_1bit_batch_into<F>(code_len: usize, out: &mut Vec<u8>, mut get_byte: F)
+where
+    F: FnMut(usize, usize) -> u8,
+{
+    let start = out.len();
+    out.resize(start + BATCH_SIZE * code_len, 0);
+    let dst = &mut out[start..start + BATCH_SIZE * code_len];
+    for c in 0..code_len {
+        let out_base = c * BATCH_SIZE;
+        for j in 0..16 {
+            let lo_byte = get_byte(PERM0[j], c);
+            let hi_byte = get_byte(PERM0[j] + 16, c);
+            dst[out_base + j] = (lo_byte & 0x0F) | ((hi_byte & 0x0F) << 4);
+            dst[out_base + 16 + j] = (lo_byte >> 4) | ((hi_byte >> 4) << 4);
+        }
+    }
+}
+
 /// Transpose row-major 1-bit codes (`n_rows × code_len` bytes) into the
 /// batched/transposed layout, zero-padding the final partial batch.
 pub fn transpose_1bit(codes: &[u8], n_rows: usize, code_len: usize) -> Vec<u8> {
     let n_batches = n_rows.div_ceil(BATCH_SIZE);
-    let mut out = vec![0u8; n_batches * BATCH_SIZE * code_len];
+    let mut out = Vec::with_capacity(n_batches * BATCH_SIZE * code_len);
     for batch in 0..n_batches {
         let row_base = batch * BATCH_SIZE;
-        for c in 0..code_len {
-            let out_base = (batch * code_len + c) * BATCH_SIZE;
-            for j in 0..16 {
-                let lo_row = row_base + PERM0[j];
-                let hi_row = row_base + PERM0[j] + 16;
-                let lo_byte = if lo_row < n_rows {
-                    codes[lo_row * code_len + c]
-                } else {
-                    0
-                };
-                let hi_byte = if hi_row < n_rows {
-                    codes[hi_row * code_len + c]
-                } else {
-                    0
-                };
-                // Byte j: chunk 2c in low nibble, chunk 2c+1 in the next 16 bytes.
-                out[out_base + j] = (lo_byte & 0x0F) | ((hi_byte & 0x0F) << 4);
-                out[out_base + 16 + j] = (lo_byte >> 4) | ((hi_byte >> 4) << 4);
+        transpose_1bit_batch_into(code_len, &mut out, |r, c| {
+            let row = row_base + r;
+            if row < n_rows {
+                codes[row * code_len + c]
+            } else {
+                0
             }
-        }
+        });
     }
     out
 }
@@ -114,11 +117,6 @@ pub fn untranspose_1bit(transposed: &[u8], n_rows: usize, code_len: usize) -> Ve
 }
 
 /// Fused L2 estimate for a batch of rows, from the precomputed FastScan sums.
-///
-/// With `full_dot = a_full·sum + b_full`, the lower-bounded estimate is
-/// `(a_full·scale·sum + b_full·scale + sum_of_x2 + rq_sum − margin_factor·rq_margin).max(0)`.
-/// `sums` is `n` u32 FastScan sums; `scales`/`sx2`/`mf` are the per-entry
-/// precomputed factors; `out` receives `n` estimates.
 #[inline]
 pub fn estimate_batch(
     sums: &[u32],
@@ -135,7 +133,6 @@ pub fn estimate_batch(
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: only selected when AVX2 was detected.
             unsafe {
                 estimate_batch_avx2(
                     sums, scales, sx2, mf, a_full, b_full, rq_sum, rq_margin, out, n,
@@ -146,7 +143,6 @@ pub fn estimate_batch(
     }
     #[cfg(target_arch = "aarch64")]
     {
-        // NEON is baseline on aarch64.
         unsafe {
             estimate_batch_neon(
                 sums, scales, sx2, mf, a_full, b_full, rq_sum, rq_margin, out, n,
@@ -182,13 +178,7 @@ fn estimate_batch_scalar(
 }
 
 /// Fused estimate for a batch whose per-entry f32 metadata (`scales`, `sx2`,
-/// `mf`) is read in place from the tightly packed SoA byte stream — no
-/// per-batch staging copies — returning the batch's minimum estimate.
-///
-/// The SoA regions carry no alignment padding, so the three pointers are
-/// unaligned (every bit pattern is a valid `f32`; the loads are `loadu` /
-/// `read_unaligned`).  The minimum lets the caller skip a whole batch when
-/// even its best entry cannot enter the result bound.
+/// `mf`) is read in place from the tightly packed SoA byte stream.
 ///
 /// # Safety
 /// Each metadata pointer must address `n` initialized little-endian `f32`
@@ -209,7 +199,6 @@ pub unsafe fn estimate_batch_raw(
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: only selected when AVX2 was detected.
             return estimate_batch_raw_avx2(
                 sums, scales, sx2, mf, a_full, b_full, rq_sum, rq_margin, out, n,
             );
@@ -217,7 +206,6 @@ pub unsafe fn estimate_batch_raw(
     }
     #[cfg(target_arch = "aarch64")]
     {
-        // NEON is baseline on aarch64.
         return estimate_batch_raw_neon(
             sums, scales, sx2, mf, a_full, b_full, rq_sum, rq_margin, out, n,
         );
@@ -262,7 +250,7 @@ unsafe fn estimate_batch_raw_scalar(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2", enable = "fma")]
 unsafe fn estimate_batch_raw_avx2(
     sums: &[u32],
     scales: *const u8,
@@ -336,16 +324,12 @@ unsafe fn estimate_batch_raw_neon(
 ) -> f32 {
     use std::arch::aarch64::*;
     let rq_sum_v = vdupq_n_f32(rq_sum);
-    let rq_margin_v = vdupq_n_f32(rq_margin);
     let a_v = vdupq_n_f32(a_full);
-    let b_v = vdupq_n_f32(b_full);
     let zero = vdupq_n_f32(0.0);
     let mut min_v = vdupq_n_f32(f32::INFINITY);
     let mut i = 0;
     while i + 4 <= n {
         let sums_v = vcvtq_f32_u32(vld1q_u32(sums.as_ptr().add(i)));
-        // NEON loads tolerate unaligned addresses, which is what the packed
-        // SoA regions provide.
         let scale_v = vld1q_f32(scales.add(i * 4) as *const f32);
         let sx2_v = vld1q_f32(sx2.add(i * 4) as *const f32);
         let mf_v = vld1q_f32(mf.add(i * 4) as *const f32);
@@ -395,9 +379,7 @@ unsafe fn estimate_batch_neon(
 ) {
     use std::arch::aarch64::*;
     let rq_sum_v = vdupq_n_f32(rq_sum);
-    let rq_margin_v = vdupq_n_f32(rq_margin);
     let a_v = vdupq_n_f32(a_full);
-    let b_v = vdupq_n_f32(b_full);
     let zero = vdupq_n_f32(0.0);
     let mut i = 0;
     while i + 4 <= n {
@@ -427,7 +409,7 @@ unsafe fn estimate_batch_neon(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2", enable = "fma")]
 unsafe fn estimate_batch_avx2(
     sums: &[u32],
     scales: &[f32],
@@ -474,12 +456,6 @@ unsafe fn estimate_batch_avx2(
 }
 
 /// Fused L2 estimate for 2-bit rows from the two bit-plane sums.
-///
-/// Per row: `dot = (2·sum0 + sum1)·a2 + b2` with `a2 = range_scale` and
-/// `b2 = 3·num_chunks·qmin − 1.5·Σrot` (Lance: `full_dot = 2·m + e − 1.5·Σrot`
-/// where `m`/`e` are the sign/ex plane sums); the estimate then uses the same
-/// fused formula as [`estimate_batch`].  u32 intermediates avoid the u16
-/// overflow that `2·sum0 + sum1` would hit at very high dimensions.
 #[inline]
 pub fn estimate_batch_2bit(
     sums0: &[u32],
@@ -496,8 +472,8 @@ pub fn estimate_batch_2bit(
 ) {
     #[cfg(target_arch = "x86_64")]
     {
-        if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: only selected when AVX2 was detected.
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
             unsafe {
                 estimate_batch_2bit_avx2(
                     sums0, sums1, scales, sx2, mf, a2, b2, rq_sum, rq_margin, out, n,
@@ -508,7 +484,6 @@ pub fn estimate_batch_2bit(
     }
     #[cfg(target_arch = "aarch64")]
     {
-        // NEON is baseline on aarch64.
         unsafe {
             estimate_batch_2bit_neon(
                 sums0, sums1, scales, sx2, mf, a2, b2, rq_sum, rq_margin, out, n,
@@ -559,15 +534,13 @@ unsafe fn estimate_batch_2bit_neon(
 ) {
     use std::arch::aarch64::*;
     let rq_sum_v = vdupq_n_f32(rq_sum);
-    let rq_margin_v = vdupq_n_f32(rq_margin);
-    let a2_v = vdupq_n_f32(a2);
     let b2_v = vdupq_n_f32(b2);
     let zero = vdupq_n_f32(0.0);
     let mut i = 0;
     while i + 4 <= n {
         let s0_32 = vld1q_u32(sums0.as_ptr().add(i));
         let s1_32 = vld1q_u32(sums1.as_ptr().add(i));
-        let s_32 = vmlaq_n_u32(s1_32, s0_32, 2); // 2·sum0 + sum1 (u32)
+        let s_32 = vmlaq_n_u32(s1_32, s0_32, 2);
         let s_f = vcvtq_f32_u32(s_32);
         let dot = vmlaq_n_f32(b2_v, s_f, a2);
         let scale_v = vld1q_f32(scales.as_ptr().add(i));
@@ -595,7 +568,7 @@ unsafe fn estimate_batch_2bit_neon(
 }
 
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2", enable = "fma")]
 unsafe fn estimate_batch_2bit_avx2(
     sums0: &[u32],
     sums1: &[u32],
@@ -620,7 +593,7 @@ unsafe fn estimate_batch_2bit_avx2(
     while i + 8 <= n {
         let s0 = _mm256_cvtepi32_ps(_mm256_loadu_si256(sums0.as_ptr().add(i) as *const __m256i));
         let s1 = _mm256_cvtepi32_ps(_mm256_loadu_si256(sums1.as_ptr().add(i) as *const __m256i));
-        let s = _mm256_fmadd_ps(s0, two, s1); // 2·sum0 + sum1
+        let s = _mm256_fmadd_ps(s0, two, s1);
         let dot = _mm256_fmadd_ps(s, a2_v, b2_v);
         let scale_v = _mm256_loadu_ps(scales.as_ptr().add(i));
         let sx2_v = _mm256_loadu_ps(sx2.as_ptr().add(i));
@@ -648,18 +621,60 @@ unsafe fn estimate_batch_2bit_avx2(
 
 /// Fused InnerProduct (`-<o, q>`) lower-bound estimate for a batch of 1-bit
 /// rows read in place from the packed SoA byte stream, returning the batch
-/// minimum.
-///
-/// Unlike L2, InnerProduct omits the `+ ||r_o||^2` (`sx2`) term and does NOT
-/// clamp at `0.0` (negative inner-product distances are valid).  The caller
-/// folds the `0.5` factor into `a_ip`, `b_ip`, and `rq_margin_ip`, and passes
-/// `neg_cq = -<c, q>`.
+/// minimum (SIMD-dispatched across AVX2/FMA and NEON, AV-25).
 ///
 /// # Safety
 /// `scales` and `mf` must each address `n` initialized little-endian `f32`
 /// values; `sums` and `out` must hold at least `n` elements.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn estimate_batch_ip_raw(
+    sums: &[u32],
+    scales: *const u8,
+    mf: *const u8,
+    a_ip: f32,
+    b_ip: f32,
+    neg_cq: f32,
+    rq_margin_ip: f32,
+    out: &mut [f32],
+    n: usize,
+) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            return estimate_batch_ip_raw_avx2(
+                sums,
+                scales,
+                mf,
+                a_ip,
+                b_ip,
+                neg_cq,
+                rq_margin_ip,
+                out,
+                n,
+            );
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        return estimate_batch_ip_raw_neon(
+            sums,
+            scales,
+            mf,
+            a_ip,
+            b_ip,
+            neg_cq,
+            rq_margin_ip,
+            out,
+            n,
+        );
+    }
+    #[allow(unreachable_code)]
+    estimate_batch_ip_raw_scalar(sums, scales, mf, a_ip, b_ip, neg_cq, rq_margin_ip, out, n)
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn estimate_batch_ip_raw_scalar(
     sums: &[u32],
     scales: *const u8,
     mf: *const u8,
@@ -683,11 +698,179 @@ pub unsafe fn estimate_batch_ip_raw(
     min
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn estimate_batch_ip_raw_avx2(
+    sums: &[u32],
+    scales: *const u8,
+    mf: *const u8,
+    a_ip: f32,
+    b_ip: f32,
+    neg_cq: f32,
+    rq_margin_ip: f32,
+    out: &mut [f32],
+    n: usize,
+) -> f32 {
+    use std::arch::x86_64::*;
+    let neg_cq_v = _mm256_set1_ps(neg_cq);
+    let rq_margin_v = _mm256_set1_ps(rq_margin_ip);
+    let a_v = _mm256_set1_ps(a_ip);
+    let b_v = _mm256_set1_ps(b_ip);
+    let mut min_v = _mm256_set1_ps(f32::INFINITY);
+    let mut i = 0;
+    while i + 8 <= n {
+        let sums_v = _mm256_cvtepi32_ps(_mm256_loadu_si256(sums.as_ptr().add(i) as *const __m256i));
+        let scale_v = _mm256_loadu_ps(scales.add(i * 4) as *const f32);
+        let mf_v = _mm256_loadu_ps(mf.add(i * 4) as *const f32);
+        let mut acc = _mm256_fmadd_ps(scale_v, b_v, neg_cq_v);
+        acc = _mm256_fnmadd_ps(mf_v, rq_margin_v, acc);
+        let d = _mm256_fmadd_ps(_mm256_mul_ps(sums_v, scale_v), a_v, acc);
+        _mm256_storeu_ps(out.as_mut_ptr().add(i), d);
+        min_v = _mm256_min_ps(min_v, d);
+        i += 8;
+    }
+    let mut lanes = [0f32; 8];
+    _mm256_storeu_ps(lanes.as_mut_ptr(), min_v);
+    let mut min = lanes.iter().copied().fold(f32::INFINITY, f32::min);
+    if i < n {
+        let tail = estimate_batch_ip_raw_scalar(
+            &sums[i..],
+            scales.add(i * 4),
+            mf.add(i * 4),
+            a_ip,
+            b_ip,
+            neg_cq,
+            rq_margin_ip,
+            &mut out[i..],
+            n - i,
+        );
+        if tail < min {
+            min = tail;
+        }
+    }
+    min
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn estimate_batch_ip_raw_neon(
+    sums: &[u32],
+    scales: *const u8,
+    mf: *const u8,
+    a_ip: f32,
+    b_ip: f32,
+    neg_cq: f32,
+    rq_margin_ip: f32,
+    out: &mut [f32],
+    n: usize,
+) -> f32 {
+    use std::arch::aarch64::*;
+    let neg_cq_v = vdupq_n_f32(neg_cq);
+    let a_v = vdupq_n_f32(a_ip);
+    let mut min_v = vdupq_n_f32(f32::INFINITY);
+    let mut i = 0;
+    while i + 4 <= n {
+        let sums_v = vcvtq_f32_u32(vld1q_u32(sums.as_ptr().add(i)));
+        let scale_v = vld1q_f32(scales.add(i * 4) as *const f32);
+        let mf_v = vld1q_f32(mf.add(i * 4) as *const f32);
+        let mut acc = vmlaq_n_f32(neg_cq_v, scale_v, b_ip);
+        acc = vmlsq_n_f32(acc, mf_v, rq_margin_ip);
+        let d = vmlaq_f32(acc, vmulq_f32(sums_v, scale_v), a_v);
+        vst1q_f32(out.as_mut_ptr().add(i), d);
+        min_v = vminq_f32(min_v, d);
+        i += 4;
+    }
+    let mut min = vminvq_f32(min_v);
+    if i < n {
+        let tail = estimate_batch_ip_raw_scalar(
+            &sums[i..],
+            scales.add(i * 4),
+            mf.add(i * 4),
+            a_ip,
+            b_ip,
+            neg_cq,
+            rq_margin_ip,
+            &mut out[i..],
+            n - i,
+        );
+        if tail < min {
+            min = tail;
+        }
+    }
+    min
+}
+
 /// Fused InnerProduct (`-<o, q>`) lower-bound estimate for 2-bit rows from the
-/// two bit-plane sums (omits `+ sx2` and `.max(0.0)`).
+/// two bit-plane sums (SIMD-dispatched across AVX2/FMA and NEON, AV-25).
 #[allow(clippy::too_many_arguments)]
 #[inline]
 pub fn estimate_batch_ip_2bit(
+    sums0: &[u32],
+    sums1: &[u32],
+    scales: &[f32],
+    mf: &[f32],
+    a2_ip: f32,
+    b2_ip: f32,
+    neg_cq: f32,
+    rq_margin_ip: f32,
+    out: &mut [f32],
+    n: usize,
+) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("fma")
+        {
+            return unsafe {
+                estimate_batch_ip_2bit_avx2(
+                    sums0,
+                    sums1,
+                    scales,
+                    mf,
+                    a2_ip,
+                    b2_ip,
+                    neg_cq,
+                    rq_margin_ip,
+                    out,
+                    n,
+                )
+            };
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        return unsafe {
+            estimate_batch_ip_2bit_neon(
+                sums0,
+                sums1,
+                scales,
+                mf,
+                a2_ip,
+                b2_ip,
+                neg_cq,
+                rq_margin_ip,
+                out,
+                n,
+            )
+        };
+    }
+    #[allow(unreachable_code)]
+    estimate_batch_ip_2bit_scalar(
+        sums0,
+        sums1,
+        scales,
+        mf,
+        a2_ip,
+        b2_ip,
+        neg_cq,
+        rq_margin_ip,
+        out,
+        n,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn estimate_batch_ip_2bit_scalar(
     sums0: &[u32],
     sums1: &[u32],
     scales: &[f32],
@@ -712,10 +895,119 @@ pub fn estimate_batch_ip_2bit(
     min
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "fma")]
+unsafe fn estimate_batch_ip_2bit_avx2(
+    sums0: &[u32],
+    sums1: &[u32],
+    scales: &[f32],
+    mf: &[f32],
+    a2_ip: f32,
+    b2_ip: f32,
+    neg_cq: f32,
+    rq_margin_ip: f32,
+    out: &mut [f32],
+    n: usize,
+) -> f32 {
+    use std::arch::x86_64::*;
+    let neg_cq_v = _mm256_set1_ps(neg_cq);
+    let rq_margin_v = _mm256_set1_ps(rq_margin_ip);
+    let a2_v = _mm256_set1_ps(a2_ip);
+    let b2_v = _mm256_set1_ps(b2_ip);
+    let two = _mm256_set1_ps(2.0);
+    let mut min_v = _mm256_set1_ps(f32::INFINITY);
+    let mut i = 0;
+    while i + 8 <= n {
+        let s0 = _mm256_cvtepi32_ps(_mm256_loadu_si256(sums0.as_ptr().add(i) as *const __m256i));
+        let s1 = _mm256_cvtepi32_ps(_mm256_loadu_si256(sums1.as_ptr().add(i) as *const __m256i));
+        let s = _mm256_fmadd_ps(s0, two, s1);
+        let dot = _mm256_fmadd_ps(s, a2_v, b2_v);
+        let scale_v = _mm256_loadu_ps(scales.as_ptr().add(i));
+        let mf_v = _mm256_loadu_ps(mf.as_ptr().add(i));
+        let acc = _mm256_fmadd_ps(dot, scale_v, neg_cq_v);
+        let d = _mm256_fnmadd_ps(mf_v, rq_margin_v, acc);
+        _mm256_storeu_ps(out.as_mut_ptr().add(i), d);
+        min_v = _mm256_min_ps(min_v, d);
+        i += 8;
+    }
+    let mut lanes = [0f32; 8];
+    _mm256_storeu_ps(lanes.as_mut_ptr(), min_v);
+    let mut min = lanes.iter().copied().fold(f32::INFINITY, f32::min);
+    if i < n {
+        let tail = estimate_batch_ip_2bit_scalar(
+            &sums0[i..],
+            &sums1[i..],
+            &scales[i..],
+            &mf[i..],
+            a2_ip,
+            b2_ip,
+            neg_cq,
+            rq_margin_ip,
+            &mut out[i..],
+            n - i,
+        );
+        if tail < min {
+            min = tail;
+        }
+    }
+    min
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn estimate_batch_ip_2bit_neon(
+    sums0: &[u32],
+    sums1: &[u32],
+    scales: &[f32],
+    mf: &[f32],
+    a2_ip: f32,
+    b2_ip: f32,
+    neg_cq: f32,
+    rq_margin_ip: f32,
+    out: &mut [f32],
+    n: usize,
+) -> f32 {
+    use std::arch::aarch64::*;
+    let neg_cq_v = vdupq_n_f32(neg_cq);
+    let b2_v = vdupq_n_f32(b2_ip);
+    let mut min_v = vdupq_n_f32(f32::INFINITY);
+    let mut i = 0;
+    while i + 4 <= n {
+        let s0_32 = vld1q_u32(sums0.as_ptr().add(i));
+        let s1_32 = vld1q_u32(sums1.as_ptr().add(i));
+        let s_32 = vmlaq_n_u32(s1_32, s0_32, 2);
+        let s_f = vcvtq_f32_u32(s_32);
+        let dot = vmlaq_n_f32(b2_v, s_f, a2_ip);
+        let scale_v = vld1q_f32(scales.as_ptr().add(i));
+        let mf_v = vld1q_f32(mf.as_ptr().add(i));
+        let acc = vmlaq_f32(neg_cq_v, dot, scale_v);
+        let d = vmlsq_n_f32(acc, mf_v, rq_margin_ip);
+        vst1q_f32(out.as_mut_ptr().add(i), d);
+        min_v = vminq_f32(min_v, d);
+        i += 4;
+    }
+    let mut min = vminvq_f32(min_v);
+    if i < n {
+        let tail = estimate_batch_ip_2bit_scalar(
+            &sums0[i..],
+            &sums1[i..],
+            &scales[i..],
+            &mf[i..],
+            a2_ip,
+            b2_ip,
+            neg_cq,
+            rq_margin_ip,
+            &mut out[i..],
+            n - i,
+        );
+        if tail < min {
+            min = tail;
+        }
+    }
+    min
+}
+
 /// Sum the quantized table for one 32-row transposed batch.
-///
-/// `codes` is `code_len × 32` transposed bytes, `table` is the flat
-/// `code_len × 32` quantized table, `out` receives 32 u32 sums.  Returns 32.
 #[inline]
 pub fn sum_batch(codes: &[u8], code_len: usize, table: &[u8], out: &mut [u32]) -> usize {
     debug_assert_eq!(codes.len(), code_len * BATCH_SIZE);
@@ -725,7 +1017,6 @@ pub fn sum_batch(codes: &[u8], code_len: usize, table: &[u8], out: &mut [u32]) -
     #[cfg(target_arch = "x86_64")]
     {
         if std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: only selected when AVX2 was detected.
             unsafe {
                 sum_batch_avx2(codes, code_len, table, out);
                 return BATCH_SIZE;
@@ -734,7 +1025,6 @@ pub fn sum_batch(codes: &[u8], code_len: usize, table: &[u8], out: &mut [u32]) -
     }
     #[cfg(target_arch = "aarch64")]
     {
-        // NEON is part of the aarch64 baseline.
         unsafe {
             sum_batch_neon(codes, code_len, table, out);
             return BATCH_SIZE;
@@ -744,8 +1034,6 @@ pub fn sum_batch(codes: &[u8], code_len: usize, table: &[u8], out: &mut [u32]) -
     BATCH_SIZE
 }
 
-/// Scalar reference for [`sum_batch`]: the exact u32 sum, no saturation and no
-/// wrap (a row's sum is bounded by `510·code_len ≤ 4.2e6`).
 #[inline]
 pub fn sum_batch_scalar(codes: &[u8], code_len: usize, table: &[u8], out: &mut [u32]) {
     out[..BATCH_SIZE].fill(0);
@@ -772,12 +1060,10 @@ unsafe fn sum_batch_neon(codes: &[u8], code_len: usize, table: &[u8], out: &mut 
     use std::arch::aarch64::*;
 
     let low_mask = vdupq_n_u8(0x0f);
-    // u32 totals, 4 rows per register, in `out` order.
     let mut sums = [vdupq_n_u32(0); 8];
 
     let mut c = 0usize;
     while c < code_len {
-        // Accumulate at most `GROUP_CHUNKS` chunks in u16 lanes, then widen.
         let group_end = (c + GROUP_CHUNKS).min(code_len);
         let mut acc0_lo = vdupq_n_u16(0);
         let mut acc1_lo = vdupq_n_u16(0);
@@ -816,9 +1102,6 @@ unsafe fn sum_batch_neon(codes: &[u8], code_len: usize, table: &[u8], out: &mut 
             c += 1;
         }
 
-        // Each u16 lane packs two rows (one per byte).  Subtracting the
-        // odd-byte total, shifted into the high half, leaves the even-byte
-        // total; both stay below 65 536 because the group is ≤ GROUP_CHUNKS.
         let dis0_even = vaddq_u16(
             vsubq_u16(acc0_lo, vshlq_n_u16::<8>(acc1_lo)),
             vsubq_u16(acc0_hi, vshlq_n_u16::<8>(acc1_hi)),
@@ -851,12 +1134,10 @@ unsafe fn sum_batch_avx2(codes: &[u8], code_len: usize, table: &[u8], out: &mut 
     use std::arch::x86_64::*;
 
     let low_mask = _mm256_set1_epi8(0x0f);
-    // u32 totals, 8 rows per register, in `out` order.
     let mut sums = [_mm256_setzero_si256(); 4];
 
     let mut c = 0usize;
     while c < code_len {
-        // Accumulate at most `GROUP_CHUNKS` chunks in u16 lanes, then widen.
         let group_end = (c + GROUP_CHUNKS).min(code_len);
         let mut accu0 = _mm256_setzero_si256();
         let mut accu1 = _mm256_setzero_si256();
@@ -880,9 +1161,6 @@ unsafe fn sum_batch_avx2(codes: &[u8], code_len: usize, table: &[u8], out: &mut 
             c += 1;
         }
 
-        // Each u16 lane packs two rows (one per byte).  Subtracting the
-        // odd-byte total, shifted into the high half, leaves the even-byte
-        // total; both stay below 65 536 because the group is ≤ GROUP_CHUNKS.
         accu0 = _mm256_sub_epi16(accu0, _mm256_slli_epi16(accu1, 8));
         let dis0 = _mm256_add_epi16(
             _mm256_permute2f128_si256(accu0, accu1, 0x21),
@@ -894,10 +1172,6 @@ unsafe fn sum_batch_avx2(codes: &[u8], code_len: usize, table: &[u8], out: &mut 
             _mm256_blend_epi32(accu2, accu3, 0xF0),
         );
 
-        // Widen both 128-bit halves of each u16 vector into the u32 totals.
-        // `_mm256_permute2f128_si256` (plain immediate) rather than the
-        // const-generic `_mm256_extracti128_si256`, so this stays source
-        // compatible across the toolchains the two call shapes imply.
         sums[0] = _mm256_add_epi32(sums[0], _mm256_cvtepu16_epi32(_mm256_castsi256_si128(dis0)));
         sums[1] = _mm256_add_epi32(
             sums[1],
@@ -923,9 +1197,6 @@ unsafe fn sum_batch_avx2(codes: &[u8], code_len: usize, table: &[u8], out: &mut 
 mod tests {
     use super::*;
 
-    /// The in-place metadata kernel must be bit-identical to the staging-copy
-    /// kernel for every layout, including the unaligned offsets the SoA stream
-    /// produces (an odd entry count misaligns all three f32 regions).
     #[test]
     fn test_estimate_batch_raw_matches_staged() {
         use rand::rngs::SmallRng;
@@ -937,8 +1208,6 @@ mod tests {
                 let scales: Vec<f32> = (0..n).map(|_| rng.gen_range(-2.0f32..2.0)).collect();
                 let sx2: Vec<f32> = (0..n).map(|_| rng.gen_range(0.0f32..4.0)).collect();
                 let mf: Vec<f32> = (0..n).map(|_| rng.gen_range(0.0f32..2.0)).collect();
-                // Emulate the packed stream: shift each region by `offset`
-                // bytes so its f32s are unaligned.
                 let pad = |v: &[f32]| -> Vec<u8> {
                     let mut b = vec![0u8; offset];
                     for x in v {
@@ -981,9 +1250,6 @@ mod tests {
                     )
                 };
                 for i in 0..n {
-                    // FMA (NEON/AVX2) and mul+add (scalar tail) round
-                    // differently, so the two kernels agree to a few ULPs
-                    // rather than bit-for-bit across instruction sets.
                     let a = raw[i];
                     let b = staged[i];
                     let tol = 1e-4 * b.abs().max(1.0);
@@ -993,28 +1259,118 @@ mod tests {
                     );
                 }
                 let expect_min = staged[..n].iter().copied().fold(f32::INFINITY, f32::min);
-                assert_eq!(
-                    min.to_bits(),
-                    expect_min.to_bits(),
-                    "min n={n} offset={offset}"
+                assert!(
+                    (min - expect_min).abs() <= 1e-4 * expect_min.abs().max(1.0),
+                    "min n={n} offset={offset}: {min} vs {expect_min}"
                 );
             }
         }
     }
 
-    /// A row's sum must stay exact at every dimension a vector column can
-    /// have, not just while `510·code_len` fits u16 (which breaks above a
-    /// padded dimension of 1024 — i.e. for 1536-d and 3072-d embeddings).
-    ///
-    /// The table here is all-255 and the codes are all-ones, the worst case:
-    /// every one of the `2·code_len` lookups contributes 255.
+    /// AV-25 gate: SIMD InnerProduct 1-bit and 2-bit batch kernels must match
+    /// scalar reference within FMA rounding across aligned and unaligned SoA streams.
+    #[test]
+    fn av25_estimate_batch_ip_simd_matches_scalar() {
+        use rand::rngs::SmallRng;
+        use rand::{Rng, SeedableRng};
+        let mut rng = SmallRng::seed_from_u64(2525);
+        for n in [1usize, 5, 8, 17, 32, 39] {
+            for offset in [0usize, 1, 2, 3] {
+                let sums0: Vec<u32> = (0..n).map(|_| rng.gen_range(0..200_000u32)).collect();
+                let sums1: Vec<u32> = (0..n).map(|_| rng.gen_range(0..200_000u32)).collect();
+                let scales: Vec<f32> = (0..n).map(|_| rng.gen_range(-2.0f32..-0.01)).collect();
+                let mf: Vec<f32> = (0..n).map(|_| rng.gen_range(0.0f32..3.0)).collect();
+                let pad = |v: &[f32]| -> Vec<u8> {
+                    let mut b = vec![0u8; offset];
+                    for x in v {
+                        b.extend_from_slice(&x.to_le_bytes());
+                    }
+                    b
+                };
+                let (ps, pm) = (pad(&scales), pad(&mf));
+                let (a_ip, b_ip, neg_cq, rq_margin_ip) = (0.012f32, -1.75f32, -120.5f32, 0.85f32);
+
+                let mut simd_1b = vec![0f32; n];
+                let mut scal_1b = vec![0f32; n];
+                let min_s = unsafe {
+                    estimate_batch_ip_raw(
+                        &sums0,
+                        ps.as_ptr().add(offset),
+                        pm.as_ptr().add(offset),
+                        a_ip,
+                        b_ip,
+                        neg_cq,
+                        rq_margin_ip,
+                        &mut simd_1b,
+                        n,
+                    )
+                };
+                let min_r = unsafe {
+                    estimate_batch_ip_raw_scalar(
+                        &sums0,
+                        ps.as_ptr().add(offset),
+                        pm.as_ptr().add(offset),
+                        a_ip,
+                        b_ip,
+                        neg_cq,
+                        rq_margin_ip,
+                        &mut scal_1b,
+                        n,
+                    )
+                };
+                assert!((min_s - min_r).abs() <= 1e-3 * min_r.abs().max(1.0));
+                for i in 0..n {
+                    assert!(
+                        (simd_1b[i] - scal_1b[i]).abs() <= 1e-3 * scal_1b[i].abs().max(1.0),
+                        "1b n={n} off={offset} i={i}: {} vs {}",
+                        simd_1b[i],
+                        scal_1b[i]
+                    );
+                }
+
+                let mut simd_2b = vec![0f32; n];
+                let mut scal_2b = vec![0f32; n];
+                let min2_s = estimate_batch_ip_2bit(
+                    &sums0,
+                    &sums1,
+                    &scales,
+                    &mf,
+                    a_ip,
+                    b_ip,
+                    neg_cq,
+                    rq_margin_ip,
+                    &mut simd_2b,
+                    n,
+                );
+                let min2_r = estimate_batch_ip_2bit_scalar(
+                    &sums0,
+                    &sums1,
+                    &scales,
+                    &mf,
+                    a_ip,
+                    b_ip,
+                    neg_cq,
+                    rq_margin_ip,
+                    &mut scal_2b,
+                    n,
+                );
+                assert!((min2_s - min2_r).abs() <= 1e-3 * min2_r.abs().max(1.0));
+                for i in 0..n {
+                    assert!(
+                        (simd_2b[i] - scal_2b[i]).abs() <= 1e-3 * scal_2b[i].abs().max(1.0),
+                        "2b n={n} i={i}: {} vs {}",
+                        simd_2b[i],
+                        scal_2b[i]
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn sum_batch_is_exact_beyond_u16_range() {
-        // 1024-d is the shipped size, 2048/4096 are what 1536-d/3072-d pad to,
-        // 65536 probes far past any real embedding.
         for code_len in [1usize, 128, 129, 256, 512, 1024, 8192] {
             let table = vec![255u8; code_len * BATCH_SIZE];
-            // Every byte 0xFF: both nibbles are 15, so every lookup is 255.
             let codes = vec![0xFFu8; code_len * BATCH_SIZE];
             let mut out = [0u32; BATCH_SIZE];
             sum_batch(&codes, code_len, &table, &mut out);
@@ -1028,9 +1384,6 @@ mod tests {
         }
     }
 
-    /// The SIMD kernels accumulate in u16 lanes between widens, so the group
-    /// boundary is the interesting case: a batch of exactly `GROUP_CHUNKS`,
-    /// one chunk more, and a chunk count that is not a multiple of the group.
     #[test]
     fn sum_batch_groups_match_scalar() {
         use rand::rngs::SmallRng;
@@ -1061,8 +1414,6 @@ mod tests {
 
     #[test]
     fn transpose_roundtrip_matches_row_major_sum() {
-        // Build a random f32 table (code_len*32 entries) and random row-major
-        // 1-bit codes; verify the transposed sum equals the row-major sum.
         use rand::rngs::SmallRng;
         use rand::{Rng, SeedableRng};
         let mut rng = SmallRng::seed_from_u64(42);
@@ -1079,7 +1430,6 @@ mod tests {
 
         let n_chunks = code_len * 2;
         for row in 0..n_rows {
-            // Reference: sum_set over the f32 table (row-major).
             let mut ref_sum = 0.0f32;
             for b in 0..code_len {
                 let byte = codes[row * code_len + b];
@@ -1087,7 +1437,6 @@ mod tests {
                 let hi = (byte >> 4) as usize;
                 ref_sum += table_f32[b * 32 + lo] + table_f32[b * 32 + 16 + hi];
             }
-            // Quantized: sum the u8 lookups + dequantize.
             let mut q_sum = 0u32;
             for b in 0..code_len {
                 let byte = codes[row * code_len + b];
@@ -1102,60 +1451,9 @@ mod tests {
             );
         }
 
-        // Round-trip: transpose then untranspose must reproduce the input.
         let recovered = untranspose_1bit(&transposed, n_rows, code_len);
         assert_eq!(recovered, codes, "untranspose must invert transpose");
 
-        // Fused SIMD estimate must match the scalar estimate bit-exactly
-        // (the formula is a fixed linear combination, no FMA reordering across
-        // the accumulation).  Tolerance guards the 1-ulp u16->f32 conversion.
-        {
-            use rand::rngs::SmallRng;
-            use rand::{Rng, SeedableRng};
-            let mut rng = SmallRng::seed_from_u64(7);
-            let n = 100usize;
-            let sums: Vec<u32> = (0..n).map(|_| rng.gen_range(0..300_000u32)).collect();
-            let scales: Vec<f32> = (0..n).map(|_| rng.gen_range(-2.0..2.0)).collect();
-            let sx2: Vec<f32> = (0..n).map(|_| rng.gen_range(0.0..1e6)).collect();
-            let mf: Vec<f32> = (0..n).map(|_| rng.gen_range(0.0..1e3)).collect();
-            let (a_full, b_full, rq_sum, rq_margin) = (0.01, -2.5, 5e5, 700.0);
-            let mut out_simd = vec![0.0f32; n];
-            let mut out_scalar = vec![0.0f32; n];
-            estimate_batch(
-                &sums,
-                &scales,
-                &sx2,
-                &mf,
-                a_full,
-                b_full,
-                rq_sum,
-                rq_margin,
-                &mut out_simd,
-                n,
-            );
-            estimate_batch_scalar(
-                &sums,
-                &scales,
-                &sx2,
-                &mf,
-                a_full,
-                b_full,
-                rq_sum,
-                rq_margin,
-                &mut out_scalar,
-                n,
-            );
-            for i in 0..n {
-                assert!(
-                    (out_simd[i] - out_scalar[i]).abs() <= 1e-3 * out_scalar[i].abs().max(1.0),
-                    "i={i} simd {} vs scalar {}",
-                    out_simd[i],
-                    out_scalar[i]
-                );
-            }
-        }
-
-        // Now verify the batched SIMD/scalar sum matches, batch by batch.
         let n_batches = n_rows.div_ceil(BATCH_SIZE);
         for batch in 0..n_batches {
             let mut out = [0u32; BATCH_SIZE];

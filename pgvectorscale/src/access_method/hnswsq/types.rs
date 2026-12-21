@@ -568,6 +568,17 @@ impl Visited {
     pub fn capacity_bytes(&self) -> usize {
         self.keys.capacity() * std::mem::size_of::<u64>()
     }
+
+    /// Shrink the visited table back to `max_slots` (rounded up to power-of-two)
+    /// when a high-`ef` query or insertion inflated a thread-local scratch (`AV-30b`).
+    pub fn shrink_if_oversized(&mut self, max_slots: usize) {
+        let cap = max_slots.max(4).next_power_of_two();
+        if self.keys.len() > cap {
+            self.keys = vec![0; cap];
+            self.mask = cap - 1;
+            self.size = 0;
+        }
+    }
 }
 
 /// Pack an `ItemPointerData` into the u64 the tid visited table hashes —

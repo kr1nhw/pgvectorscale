@@ -3,6 +3,7 @@
 //! To use the slot, certain pins and locks need to be taken
 //! See src/backend/storage/buffer/README in the Postgres src.
 
+use std::cell::Cell;
 use std::ops::Deref;
 
 use pgrx::*;
@@ -10,6 +11,56 @@ use pgrx::*;
 use pgrx::pg_sys::{
     BlockNumber, Buffer, BufferGetBlockNumber, ForkNumber, InvalidBlockNumber, ReadBufferMode,
 };
+
+thread_local! {
+    /// Active `BufferAccessStrategy` (`BAS_BULKWRITE` / `BAS_BULKREAD`) for bulk
+    /// build, consolidation, or sequential scan scopes on this backend so bulk
+    /// page reads/writes use a bounded ring buffer instead of polluting the
+    /// entire `shared_buffers` pool (AV-29c, AV-30b).
+    static ACTIVE_BAS: Cell<pg_sys::BufferAccessStrategy> =
+        const { Cell::new(std::ptr::null_mut()) };
+}
+
+/// Return the currently active `BufferAccessStrategy` on this backend (or null
+/// for PostgreSQL's default clock-sweep replacement).
+#[inline]
+pub fn current_buffer_access_strategy() -> pg_sys::BufferAccessStrategy {
+    ACTIVE_BAS.with(|c| c.get())
+}
+
+struct BasScopeGuard {
+    prev: pg_sys::BufferAccessStrategy,
+    owned: pg_sys::BufferAccessStrategy,
+}
+
+impl Drop for BasScopeGuard {
+    fn drop(&mut self) {
+        ACTIVE_BAS.with(|c| c.set(self.prev));
+        if !self.owned.is_null() {
+            unsafe {
+                pg_sys::FreeAccessStrategy(self.owned);
+            }
+        }
+    }
+}
+
+/// Execute `f` with a PostgreSQL `BufferAccessStrategy` ring buffer installed
+/// for `LockedBufferExclusive` / `LockedBufferShare` reads and extensions.
+///
+/// The strategy is freed via RAII `Drop` even if `f` unwinds via `ereport!`.
+pub unsafe fn with_buffer_access_strategy<R>(
+    strategy_type: pg_sys::BufferAccessStrategyType::Type,
+    f: impl FnOnce() -> R,
+) -> R {
+    let owned = pg_sys::GetAccessStrategy(strategy_type);
+    let prev = ACTIVE_BAS.with(|c| {
+        let old = c.get();
+        c.set(owned);
+        old
+    });
+    let _guard = BasScopeGuard { prev, owned };
+    f()
+}
 
 pub struct LockRelationForExtension<'a> {
     relation: &'a PgRelation,
@@ -71,7 +122,7 @@ impl<'a> LockedBufferExclusive<'a> {
         unsafe { Self::read_unchecked(index, block) }
     }
 
-    /// Safety: unsafe because tje block number is not verifiwed
+    /// Safety: unsafe because the block number is not verified
     unsafe fn read_unchecked(index: &'a PgRelation, block: BlockNumber) -> Self {
         let fork_number = ForkNumber::MAIN_FORKNUM;
 
@@ -80,7 +131,7 @@ impl<'a> LockedBufferExclusive<'a> {
             fork_number,
             block,
             ReadBufferMode::RBM_NORMAL,
-            std::ptr::null_mut(),
+            current_buffer_access_strategy(),
         );
 
         pg_sys::LockBuffer(buf, pg_sys::BUFFER_LOCK_EXCLUSIVE as i32);
@@ -101,7 +152,7 @@ impl<'a> LockedBufferExclusive<'a> {
             fork_number,
             block,
             ReadBufferMode::RBM_NORMAL,
-            std::ptr::null_mut(),
+            current_buffer_access_strategy(),
         );
 
         pg_sys::LockBufferForCleanup(buf);
@@ -160,7 +211,7 @@ impl<'a> LockedBufferShare<'a> {
                 fork_number,
                 block,
                 ReadBufferMode::RBM_NORMAL,
-                std::ptr::null_mut(),
+                current_buffer_access_strategy(),
             );
 
             pg_sys::LockBuffer(buf, pg_sys::BUFFER_LOCK_SHARE as i32);
@@ -192,29 +243,30 @@ impl Deref for LockedBufferShare<'_> {
     }
 }
 
-/// A transaction-level advisory lock (LOCKTAG_ADVISORY) used by the IVF
-/// read-burst (shared) / reclamation (exclusive) protocol.
+/// A transaction-level advisory lock (LOCKTAG_ADVISORY) used by the IVF and
+/// AgentVec read-burst (shared) / reclamation (exclusive) protocol.
 ///
-/// It serializes `smgrreadv` bursts against block reuse WITHOUT conflicting
-/// with the executor's relation locks: every INSERT holds RowExclusiveLock on
-/// the index relation for its whole statement, so a relation-level
-/// ShareLock/ExclusiveLock on the index would deadlock between concurrent
-/// inserters (each wanting to upgrade past the other's RowExclusiveLock).
-///
-/// Transaction-level: PostgreSQL releases it automatically at transaction
-/// end, so a mid-burst error can never leak the lock past the transaction.
+/// Packs the 32-bit namespace magic `key1` and 32-bit relation OID `key2` into
+/// one 64-bit `pg_advisory_xact_lock_int8` key so locks are per-index rather
+/// than cluster-wide.
 pub struct AdvisoryLockGuard {
     _held: (),
 }
 
 impl AdvisoryLockGuard {
+    #[inline]
+    fn pack_key(key1: i64, key2: i64) -> i64 {
+        ((key1 & 0xFFFF_FFFF) << 32) | (key2 & 0xFFFF_FFFF)
+    }
+
     /// Acquire the shared (read burst) lock.  Self-compatible: concurrent
     /// scans do not contend.
     pub fn acquire_shared(key1: i64, key2: i64) -> Self {
+        let key = Self::pack_key(key1, key2);
         unsafe {
             pgrx::direct_function_call::<()>(
                 pg_sys::pg_advisory_xact_lock_shared_int8,
-                &[key1.into_datum(), key2.into_datum()],
+                &[key.into_datum()],
             );
         }
         Self { _held: () }
@@ -223,13 +275,27 @@ impl AdvisoryLockGuard {
     /// Acquire the exclusive (reclamation) lock: waits for all in-flight read
     /// bursts before the caller frees/reuses retired blocks.
     pub fn acquire_exclusive(key1: i64, key2: i64) -> Self {
+        let key = Self::pack_key(key1, key2);
         unsafe {
             pgrx::direct_function_call::<()>(
                 pg_sys::pg_advisory_xact_lock_int8,
-                &[key1.into_datum(), key2.into_datum()],
+                &[key.into_datum()],
             );
         }
         Self { _held: () }
+    }
+
+    /// Non-blocking attempt to acquire the exclusive reclamation lock.
+    pub fn try_acquire_exclusive(key1: i64, key2: i64) -> Option<Self> {
+        let key = Self::pack_key(key1, key2);
+        let acquired = unsafe {
+            pgrx::direct_function_call::<bool>(
+                pg_sys::pg_try_advisory_xact_lock_int8,
+                &[key.into_datum()],
+            )
+            .unwrap_or(false)
+        };
+        acquired.then_some(Self { _held: () })
     }
 }
 
@@ -258,7 +324,7 @@ impl PinnedBufferShare {
                 fork_number,
                 block,
                 ReadBufferMode::RBM_NORMAL,
-                std::ptr::null_mut(),
+                current_buffer_access_strategy(),
             );
             PinnedBufferShare { buffer: buf }
         }

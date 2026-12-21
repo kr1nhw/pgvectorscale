@@ -36,6 +36,19 @@ impl IvfCentroidPage {
         self.centroids.get(index)
     }
 
+    /// Approximate Rust heap footprint in bytes (`AV-28c`: used by the
+    /// byte-bounded backend centroid cache so a few large `2047 × 2000-d`
+    /// centroid pages cannot exceed `agentvec.centroid_cache_mb`).
+    pub fn heap_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.centroids.capacity() * std::mem::size_of::<Vec<f32>>()
+            + self
+                .centroids
+                .iter()
+                .map(|c| c.capacity() * std::mem::size_of::<f32>())
+                .sum::<usize>()
+    }
+
     /// Store the centroid page and return the `ItemPointer` to its first chunk.
     /// `existing_block` reinitializes an already-allocated chain (insert path);
     /// `None` allocates a fresh chain (build path).
@@ -64,13 +77,18 @@ impl IvfCentroidPage {
             for item in tape.read(pointer) {
                 buf.extend_from_slice(item.get_data_slice());
             }
-            rkyv::from_bytes::<IvfCentroidPage>(&buf).unwrap_or_else(|e| {
+            let mut page = rkyv::from_bytes::<IvfCentroidPage>(&buf).unwrap_or_else(|e| {
                 crate::util::corrupt_data(format!(
                     "IVF: centroid-page parse failed ({} bytes): {:?}",
                     buf.len(),
                     e
                 ))
-            })
+            });
+            page.centroids.shrink_to_fit();
+            for c in &mut page.centroids {
+                c.shrink_to_fit();
+            }
+            page
         }
     }
 }

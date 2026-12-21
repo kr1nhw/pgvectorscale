@@ -1,15 +1,4 @@
 //! hnswsq insert — the Rust translation of pgvector's `hnswinsert.c`.
-//!
-//! The transactional (on-disk) insert: element/neighbor page packing with
-//! deleted-tuple reuse, the two-tuple split path, backlink updates with the
-//! connection heuristic, and the insert-page/entry-point hints.  Divergences
-//! from the reference, and only these:
-//!
-//! * no duplicate-element merging (`FindDuplicateOnDisk`/`AddDuplicateOnDisk`
-//!   always miss with the single-heaptid layout, see `types.rs`);
-//! * the value is the encoded vector (`dim × elem_bytes`), so tuple sizes are
-//!   fixed per index;
-//! * scratch buffers are caller-owned per insert instead of a reset context.
 
 use pgrx::pg_sys;
 use pgrx::*;
@@ -17,7 +6,7 @@ use pgrx::*;
 use crate::access_method::distance::{preprocess_cosine, DistanceType};
 use crate::access_method::hnswsq::types::*;
 use crate::access_method::hnswsq::utils::*;
-use crate::access_method::pg_vector::PgVectorInternal;
+use crate::access_method::pg_vector::{validate_vector_slice, PgVectorInternal};
 use crate::util::ports::{PageGetItem, PageGetItemId, PageGetMaxOffsetNumber};
 
 /// `GetInsertPage` (hnswinsert.c): the append hint from the metapage.
@@ -43,13 +32,7 @@ struct FreeOffsets {
 }
 
 /// `HnswFreeOffset` (hnswinsert.c): find a deleted element on `page` whose
-/// element and neighbor slots fit the new tuples.  The neighbor buffer is
-/// returned pinned and exclusively locked (or `buf` itself when the neighbor
-/// tuple lives on the same page).
-///
-/// # Safety
-/// `buf`/`page` are pinned and exclusively locked by the caller; the returned
-/// `nbuf` (when different) stays locked for the caller to register or unlock.
+/// element and neighbor slots fit the new tuples.
 unsafe fn free_offset(
     index: pg_sys::Relation,
     buf: pg_sys::Buffer,
@@ -65,7 +48,6 @@ unsafe fn free_offset(
         let eitemid = PageGetItemId(page, offno);
         let etup = PageGetItem(page, eitemid).cast::<ElementTupleData>();
 
-        // Skip neighbor tuples
         if (*etup).type_ != ELEMENT_TUPLE_TYPE {
             offno += 1;
             continue;
@@ -88,14 +70,11 @@ unsafe fn free_offset(
             } else {
                 nbuf = pg_sys::ReadBuffer(index, neighbor_page);
                 pg_sys::LockBuffer(nbuf, pg_sys::BUFFER_LOCK_EXCLUSIVE as i32);
-                // Skip WAL for now
                 npage = pg_sys::BufferGetPage(nbuf);
             }
 
             let nitemid = PageGetItemId(npage, neighbor_offno);
 
-            // Calculate free space individually since tuples are overwritten
-            // individually (in separate calls to PageIndexTupleOverwrite)
             let mut page_free = (*eitemid).lp_len() as usize + pg_sys::PageGetFreeSpace(page);
             let mut npage_free = (*nitemid).lp_len() as usize;
             if neighbor_page != element_page {
@@ -104,7 +83,6 @@ unsafe fn free_offset(
                 npage_free += page_free - etup_size;
             }
 
-            // Check for space
             if page_free >= etup_size && npage_free >= ntup_size {
                 return Some(FreeOffsets {
                     nbuf,
@@ -125,10 +103,6 @@ unsafe fn free_offset(
 
 /// `HnswInsertAppendPage` (hnswinsert.c): add a new page after `page` (whose
 /// buffer the caller holds exclusively) and link it.
-///
-/// # Safety
-/// The caller holds `buf`/`page` exclusively; `state` is their GenericXLog
-/// state (or null when building).
 unsafe fn insert_append_page(
     index: pg_sys::Relation,
     nbuf: &mut pg_sys::Buffer,
@@ -137,12 +111,11 @@ unsafe fn insert_append_page(
     page: pg_sys::Page,
     building: bool,
 ) {
-    // Add a new page
+    // Add a new page (recycling FSM free blocks first, `AV-19`).
     pg_sys::LockRelationForExtension(index, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
-    *nbuf = new_buffer(index);
+    *nbuf = new_buffer_recyclable(index);
     pg_sys::UnlockRelationForExtension(index, pg_sys::ExclusiveLock as pg_sys::LOCKMODE);
 
-    // Init new page
     if building {
         *npage = pg_sys::BufferGetPage(*nbuf);
     } else {
@@ -152,7 +125,6 @@ unsafe fn insert_append_page(
 
     init_page(*nbuf, *npage);
 
-    // Update previous buffer
     (*page_opaque(page)).nextblkno = pg_sys::BufferGetBlockNumber(*nbuf);
 }
 
@@ -175,7 +147,6 @@ pub unsafe fn add_element_on_disk(
     let min_combined_size =
         etup_size + neighbor_tuple_size(0, m) + std::mem::size_of::<pg_sys::ItemIdData>();
 
-    // Prepare element tuple
     let mut etup = vec![0u8; etup_size];
     set_element_tuple(
         std::ptr::null_mut(),
@@ -185,7 +156,6 @@ pub unsafe fn add_element_on_disk(
         vec_bytes,
     );
 
-    // Prepare neighbor tuple
     let mut ntup = vec![0u8; ntup_size];
     set_neighbor_tuple(
         std::ptr::null_mut(),
@@ -200,13 +170,12 @@ pub unsafe fn add_element_on_disk(
     let mut new_insert_page = pg_sys::InvalidBlockNumber;
     let mut tuple_version: u8 = 0;
 
-    let mut buf: pg_sys::Buffer = 0;
-    let mut page: pg_sys::Page = std::ptr::null_mut();
-    let mut nbuf: pg_sys::Buffer = 0;
-    let mut npage: pg_sys::Page = std::ptr::null_mut();
-    let mut state: *mut pg_sys::GenericXLogState = std::ptr::null_mut();
+    let mut buf: pg_sys::Buffer;
+    let mut page: pg_sys::Page;
+    let mut nbuf: pg_sys::Buffer;
+    let mut npage: pg_sys::Page;
+    let mut state: *mut pg_sys::GenericXLogState;
 
-    // Find a page (or two if needed) to insert the tuples
     loop {
         buf = pg_sys::ReadBuffer(index, current_page);
         pg_sys::LockBuffer(buf, pg_sys::BUFFER_LOCK_EXCLUSIVE as i32);
@@ -219,23 +188,18 @@ pub unsafe fn add_element_on_disk(
             page = pg_sys::GenericXLogRegisterBuffer(state, buf, 0);
         }
 
-        // Keep track of first page where element at level 0 can fit
         if new_insert_page == pg_sys::InvalidBlockNumber
             && pg_sys::PageGetFreeSpace(page) >= min_combined_size
         {
             new_insert_page = current_page;
         }
 
-        // First, try the fastest path
-        // Space for both tuples on the current page
-        // This can split existing tuples in rare cases
         if pg_sys::PageGetFreeSpace(page) >= combined_size {
             nbuf = buf;
             npage = page;
             break;
         }
 
-        // Next, try space from a deleted element
         if let Some(f) = free_offset(index, buf, page, etup_size, ntup_size, &mut new_insert_page) {
             if f.nbuf != buf {
                 if building {
@@ -251,19 +215,18 @@ pub unsafe fn add_element_on_disk(
             free_neighbor_offno = f.free_neighbor_offno;
             tuple_version = f.tuple_version;
 
-            // Set tuple version
             (*etup.as_mut_ptr().cast::<ElementTupleData>()).version = tuple_version;
             (*ntup.as_mut_ptr().cast::<NeighborTupleData>()).version = tuple_version;
 
             break;
         }
 
-        // Finally, try space for element only if last page
-        // Skip if both tuples can fit on the same page
         if combined_size > max_size
             && pg_sys::PageGetFreeSpace(page) >= etup_size
             && (*page_opaque(page)).nextblkno == pg_sys::InvalidBlockNumber
         {
+            nbuf = 0;
+            npage = std::ptr::null_mut();
             insert_append_page(index, &mut nbuf, &mut npage, state, page, building);
             break;
         }
@@ -271,28 +234,23 @@ pub unsafe fn add_element_on_disk(
         current_page = (*page_opaque(page)).nextblkno;
 
         if current_page != pg_sys::InvalidBlockNumber {
-            // Move to next page
             if !building {
                 pg_sys::GenericXLogAbort(state);
             }
             pg_sys::UnlockReleaseBuffer(buf);
         } else {
-            // Append a new page after the current one
             let mut newbuf: pg_sys::Buffer = 0;
             let mut newpage: pg_sys::Page = std::ptr::null_mut();
             insert_append_page(index, &mut newbuf, &mut newpage, state, page, building);
 
-            // Commit
             if building {
                 pg_sys::MarkBufferDirty(buf);
             } else {
                 pg_sys::GenericXLogFinish(state);
             }
 
-            // Unlock previous buffer
             pg_sys::UnlockReleaseBuffer(buf);
 
-            // Prepare new buffer
             buf = newbuf;
             if building {
                 state = std::ptr::null_mut();
@@ -302,8 +260,9 @@ pub unsafe fn add_element_on_disk(
                 page = pg_sys::GenericXLogRegisterBuffer(state, buf, 0);
             }
 
-            // Create new page for neighbors if needed
             if pg_sys::PageGetFreeSpace(page) < combined_size {
+                nbuf = 0;
+                npage = std::ptr::null_mut();
                 insert_append_page(index, &mut nbuf, &mut npage, state, page, building);
             } else {
                 nbuf = buf;
@@ -317,8 +276,6 @@ pub unsafe fn add_element_on_disk(
     (*e).blkno = pg_sys::BufferGetBlockNumber(buf);
     (*e).neighbor_page = pg_sys::BufferGetBlockNumber(nbuf);
 
-    // Added tuple to new page if newInsertPage is not set
-    // So can set to neighbor page instead of element page
     if new_insert_page == pg_sys::InvalidBlockNumber {
         new_insert_page = (*e).neighbor_page;
     }
@@ -341,7 +298,6 @@ pub unsafe fn add_element_on_disk(
         (*e).neighbor_offno,
     );
 
-    // Add element and neighbors
     if free_offno != pg_sys::InvalidOffsetNumber {
         if !pg_sys::PageIndexTupleOverwrite(page, (*e).offno, etup.as_mut_ptr().cast(), etup_size) {
             error!("hnswsq: failed to add index item");
@@ -379,7 +335,6 @@ pub unsafe fn add_element_on_disk(
         }
     }
 
-    // Commit
     if building {
         pg_sys::MarkBufferDirty(buf);
         if nbuf != buf {
@@ -393,23 +348,15 @@ pub unsafe fn add_element_on_disk(
         pg_sys::UnlockReleaseBuffer(nbuf);
     }
 
-    // Update the insert page
     if new_insert_page != pg_sys::InvalidBlockNumber && new_insert_page != insert_page {
         *updated_insert_page = new_insert_page;
     }
 }
 
 // ---------------------------------------------------------------------------
-// Backlinks (hnswinsert.c: HnswLoadNeighbors / LoadElementsForInsert /
-// GetUpdateIndex / UpdateNeighborOnDisk / HnswUpdateNeighborsOnDisk)
+// Backlinks
 // ---------------------------------------------------------------------------
 
-/// Load the layer's neighbor TIDs and materialize each neighbor's element
-/// into the caller's scratch buffers (pgvector `HnswLoadNeighbors` pallocs
-/// both per call; the insert scratch reuses them across inserts).  Returns
-/// the number of neighbors, or -1 when the neighbor tuple could not be read
-/// (the caller treats that as an empty list).  On success `array` holds a
-/// [`NeighborArray`] whose candidates' `element` pointers live in `elements`.
 unsafe fn load_neighbors_into(
     element: *mut Element,
     index: pg_sys::Relation,
@@ -458,20 +405,14 @@ unsafe fn load_neighbors_into(
     (*na).length as i32
 }
 
-/// `LoadElementsForInsert` (hnswinsert.c): materialize each neighbor's value
-/// and distance; stop at the first element being deleted (returning its
-/// index).
 unsafe fn load_elements_for_insert(
     array: &mut Vec<u8>,
     q: &[f32],
     index: pg_sys::Relation,
     support: &Support,
+    vec_arena: &mut ByteArena,
 ) -> i32 {
     let na = array.as_mut_ptr().cast::<NeighborArray>();
-    // SQ: quantize the query once; the neighbor distances below are integer
-    // arithmetic (see sq8_query_state).  Graph mutation restricts the
-    // pairwise form to layouts where it is value-identical to the scalar
-    // decode (sq8; see mutation_distance_mode).
     let qstate = sq8_query_state(
         support,
         q,
@@ -485,7 +426,7 @@ unsafe fn load_elements_for_insert(
         let element =
             crate::access_method::hnswsq::ptr::access::<Element>(std::ptr::null_mut(), hc.element);
         let mut distance = 0.0f32;
-        load_element(
+        load_element_with_arena(
             element,
             Some(&mut distance),
             Some(q),
@@ -494,10 +435,10 @@ unsafe fn load_elements_for_insert(
             true,
             None,
             qstate.as_ref(),
+            Some(vec_arena),
         );
         hc.distance = distance;
 
-        // Prune element if being deleted
         if (*element).heaptid_set == 0 {
             return i as i32;
         }
@@ -505,9 +446,6 @@ unsafe fn load_elements_for_insert(
     -1
 }
 
-/// `GetUpdateIndex` (hnswinsert.c): where the new element goes in `element`'s
-/// list at layer `lc` — -2 for "append to a free slot", -1 for "not selected",
-/// or the replacement index.
 #[allow(clippy::too_many_arguments)]
 unsafe fn get_update_index(
     element: *mut Element,
@@ -524,25 +462,23 @@ unsafe fn get_update_index(
     na_array: &mut Vec<u8>,
     na_tids: &mut Vec<pg_sys::ItemPointerData>,
     na_elements: &mut ElementArena,
+    na_vectors: &mut ByteArena,
 ) -> i32 {
     let mut idx: i32;
 
-    // Get latest neighbors since they may have changed. Do not lock yet since
-    // selecting neighbors can take time. Could use optimistic locking to
-    // retry if another update occurs before getting exclusive lock.
     let len = load_neighbors_into(element, index, m, lm, lc, na_array, na_tids, na_elements);
     let na = na_array.as_mut_ptr().cast::<NeighborArray>();
 
     if len < 0 || (*na).length < lm as u32 {
         idx = -2;
     } else {
-        // q = the target element's value (materialized during the search)
         let q_bytes = get_value(std::ptr::null_mut(), element, vec_bytes);
         decode.clear();
         decode.resize(support.codec.dim(), 0.0);
         support.codec.decode_into(q_bytes, decode.as_mut_slice());
 
-        idx = load_elements_for_insert(na_array, decode.as_slice(), index, support);
+        na_vectors.reset();
+        idx = load_elements_for_insert(na_array, decode.as_slice(), index, support, na_vectors);
 
         if idx == -1 {
             update_connection(
@@ -562,11 +498,6 @@ unsafe fn get_update_index(
     idx
 }
 
-/// `ConnectionExists` (hnswinsert.c).
-///
-/// `tids`/`count` come from [`neighbor_tids`], which validated the tuple's
-/// length: the loop stops at `count` so a tuple whose header under-reports its
-/// storage cannot walk past the TID array.
 unsafe fn connection_exists(
     e: *mut Element,
     tids: *mut pg_sys::ItemPointerData,
@@ -590,7 +521,6 @@ unsafe fn connection_exists(
     false
 }
 
-/// `UpdateNeighborOnDisk` (hnswinsert.c).
 #[allow(clippy::too_many_arguments)]
 unsafe fn update_neighbor_on_disk(
     element: *mut Element,
@@ -602,7 +532,6 @@ unsafe fn update_neighbor_on_disk(
     index: pg_sys::Relation,
     building: bool,
 ) {
-    // Register page
     let buf = pg_sys::ReadBuffer(index, (*element).neighbor_page);
     pg_sys::LockBuffer(buf, pg_sys::BUFFER_LOCK_EXCLUSIVE as i32);
     let state = if building {
@@ -616,19 +545,12 @@ unsafe fn update_neighbor_on_disk(
         pg_sys::GenericXLogRegisterBuffer(state, buf, 0)
     };
 
-    // Get tuple.  The helper validates the line pointer and the tuple's own
-    // `count` against its stored length before any TID is read or written.
     let (_ntup, tids, count) = neighbor_tids(page, (*element).neighbor_offno);
-
-    // Calculate index for update
     let start_idx = ((*element).level as usize - lc) * m;
 
-    // Check for existing connection
     if connection_exists(new_element, tids, count, start_idx, lm) {
         idx = -1;
     } else if idx == -2 {
-        // Find free offset if still exists
-        // TODO Retry updating connections if not
         for j in 0..lm {
             let slot = start_idx + j;
             if slot >= count {
@@ -643,14 +565,10 @@ unsafe fn update_neighbor_on_disk(
         idx += start_idx as i32;
     }
 
-    // Make robust to issues
     if idx >= 0 && (idx as usize) < count {
         let indextid = &mut *tids.add(idx as usize);
-
-        // Update neighbor on the buffer
         pgrx::itemptr::item_pointer_set_all(indextid, (*new_element).blkno, (*new_element).offno);
 
-        // Commit
         if building {
             pg_sys::MarkBufferDirty(buf);
         } else {
@@ -664,6 +582,7 @@ unsafe fn update_neighbor_on_disk(
 }
 
 /// `HnswUpdateNeighborsOnDisk` (hnswinsert.c).
+#[allow(clippy::too_many_arguments)]
 pub unsafe fn update_neighbors_on_disk(
     index: pg_sys::Relation,
     base: pg_sys::BlockNumber,
@@ -676,6 +595,38 @@ pub unsafe fn update_neighbors_on_disk(
     na_array: &mut Vec<u8>,
     na_tids: &mut Vec<pg_sys::ItemPointerData>,
     na_elements: &mut ElementArena,
+) {
+    let mut na_vectors = ByteArena::new();
+    update_neighbors_on_disk_with_arena(
+        index,
+        base,
+        support,
+        e,
+        m,
+        building,
+        pair_scratch,
+        decode,
+        na_array,
+        na_tids,
+        na_elements,
+        &mut na_vectors,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn update_neighbors_on_disk_with_arena(
+    index: pg_sys::Relation,
+    base: pg_sys::BlockNumber,
+    support: &Support,
+    e: *mut Element,
+    m: usize,
+    building: bool,
+    pair_scratch: &mut Vec<f32>,
+    decode: &mut Vec<f32>,
+    na_array: &mut Vec<u8>,
+    na_tids: &mut Vec<pg_sys::ItemPointerData>,
+    na_elements: &mut ElementArena,
+    na_vectors: &mut ByteArena,
 ) {
     let vec_bytes = support.codec.vector_bytes();
 
@@ -704,9 +655,9 @@ pub unsafe fn update_neighbors_on_disk(
                 na_array,
                 na_tids,
                 na_elements,
+                na_vectors,
             );
 
-            // New element was not selected as a neighbor
             if idx == -1 {
                 continue;
             }
@@ -716,7 +667,7 @@ pub unsafe fn update_neighbors_on_disk(
     }
 }
 
-/// `UpdateGraphOnDisk` (hnswinsert.c), minus the duplicate search.
+#[allow(clippy::too_many_arguments)]
 unsafe fn update_graph_on_disk(
     index: pg_sys::Relation,
     base: pg_sys::BlockNumber,
@@ -730,10 +681,10 @@ unsafe fn update_graph_on_disk(
     na_array: &mut Vec<u8>,
     na_tids: &mut Vec<pg_sys::ItemPointerData>,
     na_elements: &mut ElementArena,
+    na_vectors: &mut ByteArena,
 ) {
     let mut new_insert_page = pg_sys::InvalidBlockNumber;
 
-    // Add element
     add_element_on_disk(
         index,
         support,
@@ -744,13 +695,11 @@ unsafe fn update_graph_on_disk(
         building,
     );
 
-    // Update insert page if needed
     if new_insert_page != pg_sys::InvalidBlockNumber {
         update_meta_page(index, base, 0, None, new_insert_page, building);
     }
 
-    // Update neighbors
-    update_neighbors_on_disk(
+    update_neighbors_on_disk_with_arena(
         index,
         base,
         support,
@@ -762,9 +711,9 @@ unsafe fn update_graph_on_disk(
         na_array,
         na_tids,
         na_elements,
+        na_vectors,
     );
 
-    // Update entry point if needed
     if entry_point.is_none() || (*element).level > entry_point.unwrap().level {
         update_meta_page(
             index,
@@ -778,16 +727,9 @@ unsafe fn update_graph_on_disk(
 }
 
 // ---------------------------------------------------------------------------
-// Insert entry points (hnswinsert.c: HnswInsertTupleOnDisk / hnswinsert)
+// Insert entry points
 // ---------------------------------------------------------------------------
 
-/// Backend-local scratch reused across inserts.  A fresh `SearchScratch`
-/// (including its 64 KiB zeroed arena chunk), visited table, decode/pair
-/// buffers, and the neighbor-loading buffers per insert was the dominant
-/// insert cost (the same per-candidate allocation pattern the scan path
-/// fixed with its arena).  Postgres backends are single-threaded, so a
-/// thread-local is safe; the scratch is re-sized when the index's
-/// dim/m/ef_construction differ from the cached one.
 struct InsertScratch {
     search: SearchScratch,
     decode: Vec<f32>,
@@ -796,6 +738,7 @@ struct InsertScratch {
     na_array: Vec<u8>,
     na_tids: Vec<pg_sys::ItemPointerData>,
     na_elements: ElementArena,
+    na_vectors: ByteArena,
     dim: usize,
     m: usize,
     ef: usize,
@@ -822,6 +765,7 @@ fn with_insert_scratch(dim: usize, m: usize, ef: usize, f: impl FnOnce(&mut Inse
                 na_array: Vec::new(),
                 na_tids: Vec::new(),
                 na_elements: ElementArena::new(),
+                na_vectors: ByteArena::new(),
                 dim,
                 m,
                 ef,
@@ -831,23 +775,26 @@ fn with_insert_scratch(dim: usize, m: usize, ef: usize, f: impl FnOnce(&mut Inse
             *opt = Some(s);
         }
         let s = opt.as_mut().unwrap();
-        // Reuse the buffers; drop anything the previous insert left behind.
         s.visited.clear();
-        s.search.unvisited.clear();
-        s.search.tids.clear();
-        s.search.local.clear();
-        s.search.elements.reset();
+        s.search.reset();
         s.na_array.clear();
         s.na_tids.clear();
         s.na_elements.reset();
+        s.na_vectors.reset();
         f(s);
+        // AV-30b: cap retained thread-local scratch capacity after every insert.
+        let max_visited_slots = (ef.saturating_mul(m).saturating_mul(4)).clamp(4096, 262_144);
+        s.visited.shrink_if_oversized(max_visited_slots);
+        s.search.reset();
+        s.na_elements.reset();
+        s.na_vectors.reset();
+        if s.na_array.capacity() > 64 * 1024 {
+            s.na_array.shrink_to(4096);
+        }
     });
 }
 
 /// `HnswInsertTupleOnDisk` (hnswinsert.c): insert one already-encoded vector.
-/// `building` skips WAL (the build's on-disk phase).  `clamped` records
-/// whether the encode saturated any component (the scan needs it for its
-/// lower-bound proof).
 pub unsafe fn insert_tuple_on_disk(
     index: pg_sys::Relation,
     base: pg_sys::BlockNumber,
@@ -863,14 +810,7 @@ pub unsafe fn insert_tuple_on_disk(
 }
 
 /// Variant of [`insert_tuple_on_disk`] that runs `is_sealed` after acquiring
-/// the region update lock (and again if it upgrades from `ShareLock` to
-/// `ExclusiveLock`).  If `is_sealed()` returns `true`, the lock is released
-/// and `false` is returned without modifying the region.
-///
-/// This closes the TOCTOU window where an insert resolves a HOT segment before
-/// a concurrent seal takes the exclusive region barrier and seals the segment:
-/// once the barrier drops, the waiting insert acquires `ShareLock`, observes
-/// `is_sealed() == true`, and retries on the new HOT segment.
+/// the region update lock.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn insert_tuple_on_disk_checked(
     index: pg_sys::Relation,
@@ -884,10 +824,6 @@ pub unsafe fn insert_tuple_on_disk_checked(
 ) -> bool {
     let mut lockmode = pg_sys::ShareLock as pg_sys::LOCKMODE;
 
-    // Get a shared lock. This allows vacuum and segment sealing to ensure no
-    // in-flight inserts before repairing or freezing the graph. Use a page
-    // lock so it does not interfere with buffer locks (or reads when
-    // vacuuming).
     pg_sys::LockPage(index, update_lock_page(base), lockmode);
 
     if is_sealed() {
@@ -895,15 +831,10 @@ pub unsafe fn insert_tuple_on_disk_checked(
         return false;
     }
 
-    // Get m and entry point
     let mut m = 0usize;
     let mut entry = None;
     get_meta_page_info(index, base, Some(&mut m), Some(&mut entry));
 
-    // Create an element.  The level honors hnswsq.build_seed when pinned:
-    // entropy-seeded insert levels make the incremental tests' exact-match
-    // probes a random sample of the graph (the old engine pinned them for
-    // the same reason).
     let level = build_level(
         crate::access_method::hnswsq::options::HNSW_BUILD_SEED.get(),
         get_ml(m),
@@ -921,32 +852,20 @@ pub unsafe fn insert_tuple_on_disk_checked(
         value_ptr,
     );
 
-    // Prevent concurrent inserts when likely updating entry point
-    let mut entry_locked = false;
     if entry.is_none() || (*element).level > entry.as_ref().unwrap().level {
-        // Release shared lock
         pg_sys::UnlockPage(index, update_lock_page(base), lockmode);
 
-        // Get exclusive lock
         lockmode = pg_sys::ExclusiveLock as pg_sys::LOCKMODE;
         pg_sys::LockPage(index, update_lock_page(base), lockmode);
 
-        // Re-check after releasing ShareLock: a seal may have taken the
-        // exclusive barrier in the gap between UnlockPage and LockPage.
         if is_sealed() {
             pg_sys::UnlockPage(index, update_lock_page(base), lockmode);
             return false;
         }
 
-        // Get latest entry point after lock is acquired
         entry = get_entry_point(index, base);
-        entry_locked = true;
     }
 
-    // Find neighbors for element, then update the graph on disk — on the
-    // backend-local scratch (per-insert allocation of the search scratch,
-    // its 64 KiB arena chunk, the visited table, and the neighbor-loading
-    // buffers was the dominant insert cost).
     let (_m_metapage, ef_construction) =
         crate::access_method::hnswsq::utils::region_params(index, base);
     let entry_ptr = entry.as_deref_mut().map(|e| e as *mut Element);
@@ -968,7 +887,6 @@ pub unsafe fn insert_tuple_on_disk_checked(
             sq8_mode,
         );
 
-        // Update graph on disk
         update_graph_on_disk(
             index,
             base,
@@ -982,13 +900,11 @@ pub unsafe fn insert_tuple_on_disk_checked(
             &mut s.na_array,
             &mut s.na_tids,
             &mut s.na_elements,
+            &mut s.na_vectors,
         );
     });
 
-    // Release lock
     pg_sys::UnlockPage(index, update_lock_page(base), lockmode);
-
-    let _ = entry_locked;
     true
 }
 
@@ -1004,23 +920,20 @@ pub unsafe extern "C-unwind" fn aminsert(
     _index_unchanged: bool,
     _index_info: *mut pg_sys::IndexInfo,
 ) -> bool {
-    // Skip null vectors.
     if *isnull {
         return false;
     }
 
-    // The insert memory context (pgvector's insertCtx): all per-insert
-    // allocations die here.
     let mut insert_ctx = PgMemoryContexts::new("hnswsq insert temporary context");
     insert_ctx.switch_to(|_| {
         let support = init_support(index, HNSW_STANDALONE_BASE);
 
-        // Extract the vector (detoast-copy pattern shared with the old paths).
         let datum = *values;
         let detoasted = pg_sys::pg_detoast_datum_copy(datum.cast_mut_ptr());
         let pg_vec = detoasted.cast::<PgVectorInternal>();
         let mut vec = (*pg_vec).to_slice().to_vec();
         pg_sys::pfree(detoasted.cast());
+        validate_vector_slice(&vec, support.codec.dim(), "hnswsq");
         if support.dist_type == DistanceType::Cosine {
             preprocess_cosine(&mut vec);
         }
@@ -1042,10 +955,6 @@ pub unsafe extern "C-unwind" fn aminsert(
 
     false
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[cfg(test)]
 mod tests {
@@ -1074,8 +983,6 @@ mod tests {
             let mut e2 = init_element_from_block(12, 3);
             assert!(!connection_exists(&mut *e2, tids, 3, 0, 3));
 
-            // A tuple whose header under-reports its storage must not let the
-            // scan walk past the TID array it was handed.
             assert!(!connection_exists(&mut *e, tids, 1, 0, 3));
         }
     }

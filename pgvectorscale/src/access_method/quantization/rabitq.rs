@@ -51,6 +51,19 @@ pub fn padded_dim(dim: usize) -> usize {
     dim.max(1).next_power_of_two()
 }
 
+/// Bit-width error-margin scale factor (`AV-25`).
+#[inline]
+pub const fn margin_bit_scale(num_bits: u8) -> f32 {
+    match num_bits {
+        0 | 1 => 1.0,
+        2 => 0.5,
+        3 => 0.35,
+        4 => 0.25,
+        5..=7 => 0.15,
+        _ => 0.10,
+    }
+}
+
 /// In-place fast Walsh-Hadamard transform (unscaled, symmetric: H = Hᵀ,
 /// H² = n·I).  `values.len()` must be a power of two.
 #[inline]
@@ -852,7 +865,11 @@ impl RabitqQuantizer {
         let res_dot = l1_of_rotated.max(1e-9);
         let scale = -2.0 * sum_of_x2 / res_dot;
         let est = full_dot * scale + sum_of_x2 + rq.sum_of_x2;
-        let margin = bound_sigma * 2.0 * sum_of_x2.max(0.0).sqrt() * rq.sum_of_x2.max(0.0).sqrt()
+        let margin = bound_sigma
+            * margin_bit_scale(num_bits)
+            * 2.0
+            * sum_of_x2.max(0.0).sqrt()
+            * rq.sum_of_x2.max(0.0).sqrt()
             / (self.dim as f32).sqrt().max(1.0);
         (est - margin).max(0.0)
     }
@@ -876,7 +893,10 @@ impl RabitqQuantizer {
         let res_dot = l1_of_rotated.max(1e-9);
         let half_scale = -sum_of_x2 / res_dot;
         let est = full_dot * half_scale + neg_cq;
-        let margin = bound_sigma * sum_of_x2.max(0.0).sqrt() * rq.sum_of_x2.max(0.0).sqrt()
+        let margin = bound_sigma
+            * margin_bit_scale(num_bits)
+            * sum_of_x2.max(0.0).sqrt()
+            * rq.sum_of_x2.max(0.0).sqrt()
             / (self.dim as f32).sqrt().max(1.0);
         est - margin
     }
@@ -1840,7 +1860,8 @@ mod two_bit_tests {
         fastscan.sum_batch(&p0, &mut s0);
         fastscan.sum_batch(&p1, &mut s1);
         let scale = -2.0 * qv.sum_of_x2 / qv.l1_of_rotated.max(1e-9);
-        let margin_factor = 2.0 * qv.sum_of_x2.max(0.0).sqrt() / (q.dim() as f32).sqrt().max(1.0);
+        let margin_factor = margin_bit_scale(2) * 2.0 * qv.sum_of_x2.max(0.0).sqrt()
+            / (q.dim() as f32).sqrt().max(1.0);
         let mut out = [0f32; 32];
         fastscan.estimate_batch_2bit(
             &s0,

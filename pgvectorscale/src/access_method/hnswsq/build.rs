@@ -373,7 +373,7 @@ unsafe fn insert_tuple(
         return false;
     }
 
-    // Form index value: detoast, normalize for cosine, encode.
+    // Form index value: detoast, validate (AV-17), normalize for cosine, encode.
     build.vector.clear();
     {
         let detoasted = pg_sys::pg_detoast_datum_copy((*values).cast_mut_ptr());
@@ -381,6 +381,11 @@ unsafe fn insert_tuple(
         build.vector.extend_from_slice((*pg_vec).to_slice());
         pg_sys::pfree(detoasted.cast());
     }
+    crate::access_method::pg_vector::validate_vector_slice(
+        &build.vector,
+        build.dimensions,
+        "hnswsq",
+    );
     if build.support.dist_type == DistanceType::Cosine {
         preprocess_cosine(&mut build.vector);
     }
@@ -964,14 +969,19 @@ unsafe fn begin_parallel(build: &mut BuildState, isconcurrent: bool, request: i3
         + pg_sys::table_parallelscan_estimate(build.heap.unwrap(), snapshot);
     estimate_chunk(pcxt, estshared);
 
-    // Leave space for other objects in shared memory (Docker has a default
-    // limit of 64 MB for shm_size, which happens to be the default value of
-    // maintenance_work_mem)
+    // Leave space for shared overhead + per-participant private scratch (`AV-29b`).
     let mut estarea = (pg_sys::maintenance_work_mem as usize).saturating_mul(1024);
-    let estother = 3 * 1024 * 1024;
-    if estarea > estother {
-        estarea -= estother;
+    let worker_scratch = ((request as usize) + 1).saturating_mul(2 * 1024 * 1024);
+    let estother = (3 * 1024 * 1024usize).saturating_add(worker_scratch);
+    if estarea <= estother + 2 * 1024 * 1024 {
+        if isconcurrent {
+            pg_sys::UnregisterSnapshot(snapshot);
+        }
+        pg_sys::DestroyParallelContext(pcxt);
+        pg_sys::ExitParallelMode();
+        return;
     }
+    estarea -= estother;
     estarea = estarea.min(MAX_GRAPH_MEMORY);
     estimate_chunk(pcxt, estarea);
     estimate_keys(pcxt, 2);
@@ -1251,6 +1261,7 @@ pub unsafe fn init_build_state(
 struct SampleState {
     sample: Vec<Vec<f32>>,
     sample_size: usize,
+    dimensions: usize,
     nrows: usize,
     distance_type: DistanceType,
     rng: rand::rngs::SmallRng,
@@ -1273,11 +1284,11 @@ unsafe extern "C-unwind" fn sample_callback(
     let pg_vec = detoasted.cast::<PgVectorInternal>();
     let mut vec = (*pg_vec).to_slice().to_vec();
     pg_sys::pfree(detoasted.cast());
+    crate::access_method::pg_vector::validate_vector_slice(&vec, state.dimensions, "hnswsq");
     if state.distance_type == DistanceType::Cosine {
         preprocess_cosine(&mut vec);
     }
 
-    // Reservoir sampling of size sample_size.
     if state.sample.len() < state.sample_size {
         state.sample.push(vec);
     } else {
@@ -1298,12 +1309,7 @@ unsafe fn relation_needs_wal(index: pg_sys::Relation) -> bool {
     (*(*index).rd_rel).relpersistence == pg_sys::RELPERSISTENCE_PERMANENT as std::os::raw::c_char
 }
 
-/// `BuildIndex` (hnswbuild.c).
-/// The bulk build into one hnswsq region at `region_base` — the standalone
-/// AM's `build_index` and AgentVec's embedded HOT-region build (whose base
-/// is the relation end, not block 0) share this body.  The region's
-/// metapage, calibration chain and pages are all written relative to
-/// `region_base`.
+/// The bulk build into one hnswsq region at `region_base`.
 pub unsafe fn build_region(
     heap: Option<pg_sys::Relation>,
     index: pg_sys::Relation,
@@ -1315,18 +1321,22 @@ pub unsafe fn build_region(
     sample_size: usize,
 ) -> (f64, f64) {
     let index_rel = PgRelation::from_pg(index);
-    let dimensions = index_rel
+    let atttypmod = index_rel
         .tuple_desc()
         .get(0)
         .map(|attr| attr.atttypmod)
-        .unwrap_or(-1) as usize;
+        .unwrap_or(-1);
+    let dimensions =
+        crate::access_method::pg_vector::validate_typmod_dimension(atttypmod, MAX_DIM, "hnswsq");
 
-    // SQ8: reservoir-sample + train BEFORE the build.  The metapage must
-    // claim block 0 before the calibration chain writes (the old engine's
-    // ordering lesson), and the chain must exist before parallel workers
-    // start (they read the codec from it) — so: train in memory, write the
-    // metapage, write the chain, record its pointer.
     let codec = if precision.needs_calibration() {
+        let bytes_per_vec = dimensions
+            .saturating_mul(std::mem::size_of::<f32>())
+            .saturating_add(std::mem::size_of::<Vec<f32>>());
+        let max_by_budget = (crate::access_method::build::training_budget_bytes().max(256 * 1024)
+            / bytes_per_vec.max(1))
+        .max(64);
+        let capped_sample = sample_size.clamp(1, max_by_budget);
         let seed = HNSW_BUILD_SEED.get();
         let rng = if seed < 0 {
             rand::rngs::SmallRng::from_entropy()
@@ -1334,8 +1344,9 @@ pub unsafe fn build_region(
             rand::rngs::SmallRng::seed_from_u64(seed as u64)
         };
         let mut sample_state = SampleState {
-            sample: Vec::with_capacity(sample_size),
-            sample_size,
+            sample: Vec::with_capacity(capped_sample.min(4096)),
+            sample_size: capped_sample,
+            dimensions,
             nrows: 0,
             distance_type: resolve_distance_type(index),
             rng,
@@ -1350,6 +1361,7 @@ pub unsafe fn build_region(
             );
         }
         let calib = Sq8Calibration::train(&sample_state.sample, dimensions);
+        drop(sample_state);
 
         create_meta_page(
             index,

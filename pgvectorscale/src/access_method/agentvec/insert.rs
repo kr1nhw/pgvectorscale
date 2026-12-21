@@ -17,30 +17,6 @@
 //! No migration, no centroid retraining, no re-encoding and no posting-list
 //! rewrite happens here; the sealed segment is handed to asynchronous
 //! maintenance, which is what phase 4/5 add.
-//!
-//! # The HOT pool
-//!
-//! `hot_segment_count` (default 1) controls how many HOT segments accept
-//! inserts at the same time.  The pool is *derived from the published
-//! directory* — every segment with `level == Hot` and `state == Published` is
-//! appendable — so it needs no new on-disk metadata and no format version
-//! bump: an index written by an earlier build simply has one such segment.
-//! The directory pointer is the invalidation key for the backend-local cache,
-//! because every publication allocates a fresh chained item, so a changed
-//! pointer always means the pool changed.
-//!
-//! Every member is an independent embedded hnswsq region with its own
-//! metapage, insert page, header page and entry point, and every member stays
-//! `Published` and searchable until it is sealed, so the transaction contract
-//! is unchanged: the entry is written into the region and WAL-logged inside
-//! the inserting transaction, exactly as it was with a single HOT segment.
-//!
-//! Lock protocol (see `meta_page`): the metadata path takes the meta page lock
-//! and then a segment header lock inside it; the plain append path takes only
-//! the header lock.  The order is never inverted.  Sealing additionally takes
-//! the *region* update page lock exclusively (the same lock every insert holds
-//! in share mode for the duration of its graph update) so a segment can never
-//! be sealed while an insert is in flight against it.
 
 use pgrx::*;
 
@@ -122,12 +98,6 @@ pub struct HotSegment {
 }
 
 /// Resolve the segment foreground inserts should target.
-///
-/// `None` means the index has no usable HOT segment yet (an index whose
-/// directory was never populated), which the caller fixes by opening one.
-///
-/// This is the single-segment form, kept for the paths that only need *one*
-/// appendable segment.  The foreground insert path uses [`resolve_hot_pool`].
 pub unsafe fn current_hot_segment(index: &PgRelation) -> Option<HotSegment> {
     let meta = AgentVecMetaPage::fetch(index);
     let hot_id = meta.get_hot_segment_id();
@@ -153,16 +123,10 @@ pub unsafe fn current_hot_segment(index: &PgRelation) -> Option<HotSegment> {
 // The HOT pool
 // ---------------------------------------------------------------------------
 
-/// Whether a directory entry is a segment foreground inserts may append to.
-///
-/// A segment stops being appendable the moment it is sealed (its state leaves
-/// `Published`), which is what lets the pool be derived from the published
-/// directory with no extra metadata.
 fn is_appendable_hot(segment: &AgentVecSegmentMeta) -> bool {
     segment.level() == SegmentLevel::Hot && segment.state() == SegmentState::Published
 }
 
-/// The appendable HOT segments of a published directory, in directory order.
 fn pool_from_directory(directory: &AgentVecDirectory) -> Vec<HotSegment> {
     directory
         .segments
@@ -171,9 +135,6 @@ fn pool_from_directory(directory: &AgentVecDirectory) -> Vec<HotSegment> {
         .map(|s| HotSegment {
             segment_id: s.segment_id,
             header: s.header,
-            // The authoritative count lives in the header, which the append
-            // path reads for the segment it picks; the directory copy is only
-            // used to spread load and may lag.
             num_entries: s.vector_count,
             algorithm: s.algorithm(),
             code_root: s.code_root,
@@ -181,72 +142,34 @@ fn pool_from_directory(directory: &AgentVecDirectory) -> Vec<HotSegment> {
         .collect()
 }
 
-/// A resolved pool plus the per-backend bookkeeping used to spread inserts.
 struct CachedPool {
-    /// Identity of the index this pool belongs to.
     relid: pg_sys::Oid,
-    /// The published directory pointer the pool was resolved from.  Every
-    /// publication allocates a fresh chained item, so a different pointer
-    /// always means a different pool.
+    rel_number: pg_sys::RelFileNumber,
     directory_pointer: ItemPointer,
-    /// The appendable segments, in directory order.
     segments: Vec<HotSegment>,
-    /// Inserts this backend has made into each member since resolution, so a
-    /// backend does not keep choosing the same segment every time.  Indexed in
-    /// lockstep with `segments`.
     local_pending: Vec<u64>,
 }
 
 thread_local! {
-    /// Backend-local HOT pool cache.  Backends are single-threaded, so a
-    /// thread-local is safe.
     static HOT_POOL: std::cell::RefCell<Option<CachedPool>> =
         const { std::cell::RefCell::new(None) };
 }
 
-/// How many HOT segments the writer side should keep appendable.
-///
-/// Returns a value in `1..=MAX_HOT_SEGMENT_COUNT`.
-///
-/// * an explicit `hot_segment_count` is honoured as-is (clamped to the pool
-///   bounds);
-/// * [`HOT_SEGMENT_COUNT_AUTO`] derives the count from the *consolidation
-///   backlog* — the number of HOT segments already sealed and waiting for
-///   maintenance.  That is the in-index signal for "the write side is
-///   producing sealed segments faster than maintenance drains them", the one
-///   condition under which a second appendable segment genuinely helps: the
-///   writers of a sealing, not-yet-consolidated segment can continue in a
-///   sibling instead of queuing behind the seal.  It needs no new persistent
-///   state, because the backlog is already visible in the published directory.
-///
-/// Measured on 32 vCPU / PG 17.11 with 8, 16 and 32 concurrent inserters, K
-/// independent hnswsq regions (emulated with K independent indexes holding
-/// identical graphs) produced no aggregate throughput change, so the default
-/// is 1 rather than auto: the foreground cost is per-row CPU and
-/// buffer-manager work, not contention on one graph's pages.
 fn effective_hot_segment_count(configured: usize, backlog: usize) -> usize {
     if configured != HOT_SEGMENT_COUNT_AUTO {
         return configured.clamp(1, MAX_HOT_SEGMENT_COUNT);
     }
-    // Grow with the backlog, but conservatively: every extra HOT segment is
-    // searched by every scan.
     const AUTO_CEILING: usize = 4;
     (1 + backlog).clamp(1, AUTO_CEILING.min(MAX_HOT_SEGMENT_COUNT))
 }
 
-/// Resolve the appendable HOT pool for `index`.
-///
-/// The authoritative segment list is the published directory; the backend-local
-/// cache is keyed on `(index, directory pointer)`, so the steady-state path
-/// only pays a pointer comparison on top of the meta page read the caller
-/// already did.  A changed pointer (any seal, consolidation or build) forces a
-/// reload, which is exactly when the pool can change.
 unsafe fn resolve_hot_pool(
     index: &PgRelation,
     meta: &AgentVecMetaPage,
     options: &TSVAgentVecOptions,
 ) -> Vec<HotSegment> {
     let relid = index.oid();
+    let rel_number = (*index.as_ptr()).rd_locator.relNumber;
     let pointer = meta
         .get_directory_pointer()
         .unwrap_or_else(ItemPointer::new_invalid);
@@ -254,16 +177,16 @@ unsafe fn resolve_hot_pool(
     HOT_POOL.with(|cell| {
         let mut slot = cell.borrow_mut();
         let fresh = match slot.as_ref() {
-            Some(c) => c.relid != relid || c.directory_pointer != pointer,
+            Some(c) => {
+                c.relid != relid
+                    || c.rel_number != rel_number
+                    || c.directory_pointer != pointer
+            }
             None => true,
         };
         let backlog = if fresh {
             let directory = meta.load_directory(index);
             let mut segments = pool_from_directory(&directory);
-            // The directory's `vector_count` is only refreshed when a segment
-            // is sealed, so for appendable HOT segments it is a placeholder.
-            // Read each member's header for the authoritative count; this
-            // happens once per publication (K page reads), not per insert.
             for seg in segments.iter_mut() {
                 seg.num_entries = AgentVecSegmentHeader::load(index, seg.header).num_entries;
             }
@@ -281,6 +204,7 @@ unsafe fn resolve_hot_pool(
             let local_pending = vec![0u64; segments.len()];
             *slot = Some(CachedPool {
                 relid,
+                rel_number,
                 directory_pointer: pointer,
                 segments,
                 local_pending,
@@ -292,8 +216,6 @@ unsafe fn resolve_hot_pool(
         let cached = slot.as_mut().expect("pool just populated");
         let k = effective_hot_segment_count(options.get_hot_segment_count(), backlog);
 
-        // Spread the inserts over the first `k` members, accounting for what
-        // this backend has already put into each since resolution.
         let mut best = usize::MAX;
         let mut best_load = u64::MAX;
         for (i, seg) in cached.segments.iter().enumerate().take(k) {
@@ -311,28 +233,17 @@ unsafe fn resolve_hot_pool(
     })
 }
 
-/// Drop the backend-local pool cache, forcing the next insert to reload the
-/// published directory.  Called after a publication that can change the pool.
 fn invalidate_hot_pool_cache() {
     HOT_POOL.with(|cell| *cell.borrow_mut() = None);
 }
 
 /// A guard holding a segment's hnswsq region update page lock exclusively.
-///
-/// This is the *same* lock `insert_tuple_on_disk` takes in share mode for the
-/// whole duration of a graph update, so acquiring it exclusively is a barrier:
-/// it waits for every in-flight insert into that region to finish and keeps new
-/// ones out until the guard is dropped.  Sealing under this guard is what
-/// guarantees a segment cannot be demoted while an insert is in flight against
-/// it — the precondition for consolidation to collect a complete snapshot.
 pub struct RegionUpdateBarrierGuard {
     index: pg_sys::Relation,
     base: pg_sys::BlockNumber,
 }
 
 impl RegionUpdateBarrierGuard {
-    /// Acquire the barrier.  Returns `None` for a segment with no HNSW region
-    /// (a `FLAT` HOT segment), where there is no graph to protect.
     pub unsafe fn acquire_region(index: &PgRelation, base: pg_sys::BlockNumber) -> Option<Self> {
         if base == 0 || base == pg_sys::InvalidBlockNumber {
             return None;
@@ -362,12 +273,6 @@ impl Drop for RegionUpdateBarrierGuard {
 }
 
 /// Create a fresh HOT segment and publish it in the directory.
-///
-/// Must be called with the meta page's content lock held (the caller passes
-/// the meta it is mutating).  Extends the relation twice — once for the
-/// segment header page, once for the new directory item — and atomically
-/// republishes the directory, so a reader either sees the old directory (the
-/// new segment simply does not exist for it yet) or the new one.
 unsafe fn open_new_hot_segment(
     index: &PgRelation,
     directory: &mut AgentVecDirectory,
@@ -380,11 +285,9 @@ unsafe fn open_new_hot_segment(
     let header = AgentVecSegmentHeader::new(level, algorithm);
     let header_pointer = header.store_new(index);
 
-    // The HNSW region: metapage at its base block, written under the
-    // relation extension lock (create_meta_page asserts the base matches the
-    // relation end).
     let base = create_hot_region(
         index,
+        meta,
         meta.get_num_dimensions(),
         options.get_hot_precision(),
         options.get_hot_m(),
@@ -417,32 +320,42 @@ unsafe fn open_new_hot_segment(
 }
 
 /// Create the embedded hnswsq region of a fresh HOT segment and return its
-/// base block.
-///
-/// The caller must hold the relation extension lock so the region's first
-/// block is exactly the relation end (asserted by `create_meta_page`).  The
-/// region is an ordinary hnswsq metapage + graph pages inside the AgentVec
-/// relation; nothing here touches any other segment.
+/// base block, reusing a reclaimed 2-block extent when available (`AV-19`).
 unsafe fn create_hot_region(
     index: &PgRelation,
+    meta: &mut AgentVecMetaPage,
     dim: u32,
     precision: HnswPrecision,
     m: usize,
     ef_construction: usize,
 ) -> pg_sys::BlockNumber {
+    if !precision.needs_calibration() {
+        if let Some(reclaimed_base) = meta.allocate_range_locked(index, 2) {
+            crate::access_method::hnswsq::utils::init_region(
+                index.as_ptr(),
+                reclaimed_base,
+                dim as usize,
+                m,
+                ef_construction,
+                precision,
+                ItemPointer::new_invalid(),
+            );
+            return reclaimed_base;
+        }
+    }
+
     let _ext_lock = crate::util::buffer::LockRelationForExtension::new(index);
     let calibration = if precision.needs_calibration() {
-        // An empty-start HOT segment has no samples: use the provisional
-        // [-1, 1] calibration (the hnswsq convention for incremental builds).
-        // Store it FIRST: it extends the relation, and the region base must
-        // be the relation end *after* it (create_meta_page asserts this).
         let calib = Sq8Calibration::provisional(dim as usize);
         calib.store(index)
     } else {
         ItemPointer::new_invalid()
     };
-    let base =
-        pg_sys::RelationGetNumberOfBlocksInFork(index.as_ptr(), pg_sys::ForkNumber::MAIN_FORKNUM);
+    let base = if let Some(reclaimed_base) = meta.allocate_range_locked(index, 2) {
+        reclaimed_base
+    } else {
+        pg_sys::RelationGetNumberOfBlocksInFork(index.as_ptr(), pg_sys::ForkNumber::MAIN_FORKNUM)
+    };
     crate::access_method::hnswsq::utils::init_region(
         index.as_ptr(),
         base,
@@ -462,9 +375,6 @@ pub unsafe fn open_initial_hot_segment(index: &PgRelation) -> u64 {
         let mut directory = meta.load_directory(index);
         let already = directory.segments.iter().any(is_appendable_hot);
         if already {
-            // Someone else created a live HOT while we waited for the meta
-            // lock.  (A retired bulk-built segment must NOT count: nothing
-            // would ever open its successor.)
             return meta.get_hot_segment_id();
         }
         open_new_hot_segment(index, &mut directory, meta, SegmentLevel::Hot, &options)
@@ -474,17 +384,10 @@ pub unsafe fn open_initial_hot_segment(index: &PgRelation) -> u64 {
 }
 
 /// Top the appendable HOT pool up to `hot_segment_count` members.
-///
-/// Called from the build path (so a fresh index already has the requested
-/// number of appendable segments, and the steady-state insert path never has to
-/// take the meta lock to create one) and from the insert path when the pool is
-/// short of its configured size.  Returns the number of members after the call.
 pub unsafe fn ensure_hot_pool(index: &PgRelation) -> usize {
     let options = TSVAgentVecOptions::from_relation(index);
     let configured = options.get_hot_segment_count();
     if configured == HOT_SEGMENT_COUNT_AUTO {
-        // A fresh index has no consolidation backlog, so the adaptive count
-        // starts at 1 and grows as sealed segments accumulate.
         ensure_initial_hot_segment(index);
         return 1;
     }
@@ -515,7 +418,6 @@ pub unsafe fn ensure_hot_pool(index: &PgRelation) -> usize {
     members
 }
 
-/// Make sure at least one appendable HOT segment exists.
 unsafe fn ensure_initial_hot_segment(index: &PgRelation) {
     let options = TSVAgentVecOptions::from_relation(index);
     let created = AgentVecMetaPage::update(index, |meta| {
@@ -532,28 +434,9 @@ unsafe fn ensure_initial_hot_segment(index: &PgRelation) {
 }
 
 /// Seal `expected_hot_id` and open its successor.
-///
-/// Returns true when this call performed the seal (false means another
-/// transaction got there first).  The work is metadata only: sealing freezes
-/// the segment's active chain descriptor, and the new segment is an empty
-/// header plus one directory republication — the vectors themselves are not
-/// touched (design §10).
-///
-/// The seal runs under [`RegionUpdateBarrierGuard`], so it also waits for every
-/// in-flight insert into the segment's HNSW region and keeps new ones out
-/// until the segment has left the appendable pool.  That is what makes the
-/// subsequent consolidation able to collect a complete snapshot of the region
-/// (without it, an insert that had already resolved the segment could append
-/// after the collector walked the graph, and the row would be missing from both
-/// the replacement segment and the retired source).
 pub unsafe fn seal_hot_and_open_new(index: &PgRelation, expected_hot_id: u64) -> bool {
     let options = TSVAgentVecOptions::from_relation(index);
 
-    // Resolve the region base *before* taking any lock, then the barrier, then
-    // the meta lock.  Lock order: region page lock -> meta content lock ->
-    // segment header content lock, which is consistent with the plain append
-    // path (region page lock -> header content lock) and with the documented
-    // meta -> header order.
     let region_base = {
         let meta = AgentVecMetaPage::fetch(index);
         meta.load_directory(index)
@@ -569,20 +452,12 @@ pub unsafe fn seal_hot_and_open_new(index: &PgRelation, expected_hot_id: u64) ->
             return false;
         };
         if !is_appendable_hot(segment) {
-            // Another transaction already sealed it (or it was never
-            // appendable).  A successor may still be missing if that
-            // transaction crashed between the two steps, so fall through and
-            // make sure one exists.
             if !directory.segments.iter().any(is_appendable_hot) {
                 open_new_hot_segment(index, &mut directory, meta, SegmentLevel::Hot, &options);
             }
             return false;
         }
         let header_pointer = segment.header;
-        // Freeze the active chain and mark the header state sealed so any
-        // concurrent inserter waiting on the region barrier observes the seal
-        // under lock and retries on the new HOT segment.  This takes the
-        // header lock while holding the meta lock (the documented order).
         let (vector_count, live_count, dead_count) =
             AgentVecSegmentHeader::update(index, header_pointer.block_number, |header| {
                 header.seal_active();
@@ -598,13 +473,8 @@ pub unsafe fn seal_hot_and_open_new(index: &PgRelation, expected_hot_id: u64) ->
         let segment = directory
             .get_mut(expected_hot_id)
             .expect("hot segment disappeared");
-        // The frozen segment is fully searchable; it is only marked as an
-        // input for asynchronous maintenance.
         segment.state = SegmentState::QueuedForMigration as u8;
         segment.generation += 1;
-        // Directory counts are refreshed when the directory is republished
-        // anyway (here); between publications the segment header is the
-        // authoritative source, which is what `agentvec_index_info()` reports.
         segment.vector_count = vector_count;
         segment.live_count = live_count;
         segment.dead_count = dead_count;
@@ -614,48 +484,52 @@ pub unsafe fn seal_hot_and_open_new(index: &PgRelation, expected_hot_id: u64) ->
         true
     });
 
-    // The directory was republished either way, so the pool must be reloaded.
+    drop(_barrier);
     invalidate_hot_pool_cache();
+    if sealed {
+        // AV-26: Ensure the per-database maintenance worker is alive whenever a
+        // live DML seal produces a queued HOT segment (covers post-restart or
+        // worker-exit recovery without requiring another CREATE INDEX).
+        crate::access_method::agentvec::maintenance::maybe_launch_worker_nonblocking();
+    }
     sealed
 }
 
-/// Copy a vector datum into `out`, reusing its allocation, and validate the
-/// dimension.
-///
-/// `pg_detoast_datum` hands back the input pointer untouched for a plain,
-/// uncompressed varlena — the common case for a vector that fits the heap
-/// tuple — so only a toasted or compressed datum costs an allocation, and that
-/// copy is ours to free.  `pg_detoast_datum_copy` copies unconditionally, and
-/// the copy was then followed by a `to_vec()`: two whole-vector copies per row,
-/// behind an ownership test that could never fire.
+/// Copy a vector datum into `out`, reusing its allocation, and validate both
+/// its dimension and coordinate finiteness (`AV-17`).
 pub unsafe fn extract_vector_into(datum: pg_sys::Datum, expected_dim: usize, out: &mut Vec<f32>) {
     let raw = datum.cast_mut_ptr::<pg_sys::varlena>();
     let detoasted = pg_sys::pg_detoast_datum(raw);
     let pg_vec = detoasted.cast::<PgVectorInternal>();
-    let dim = (*pg_vec).dim as usize;
-    if dim != expected_dim {
+    let slice = (*pg_vec).to_slice();
+    let dim = slice.len();
+    let all_finite = dim == expected_dim && slice.iter().all(|v| v.is_finite());
+    if dim != expected_dim || !all_finite {
         if detoasted != raw {
             pg_sys::pfree(detoasted.cast());
         }
-        error!(
-            "agentvec: vector has {} dimensions, index expects {}",
-            dim, expected_dim
-        );
+        if dim != expected_dim {
+            pgrx::ereport!(
+                ERROR,
+                pgrx::pg_sys::errcodes::PgSqlErrorCode::ERRCODE_DATA_EXCEPTION,
+                format!("agentvec: vector has {dim} dimensions, index expects {expected_dim}")
+            );
+        } else {
+            pgrx::ereport!(
+                ERROR,
+                pgrx::pg_sys::errcodes::PgSqlErrorCode::ERRCODE_DATA_EXCEPTION,
+                "agentvec: vector coordinates must be finite (NaN/Infinity not allowed)"
+            );
+        }
     }
     out.clear();
-    out.extend_from_slice((*pg_vec).to_slice());
-    // Only a copy is ours; a plain varlena still belongs to the tuple whose
-    // slot is being read and must not be freed here.
+    out.extend_from_slice(slice);
     if detoasted != raw {
         pg_sys::pfree(detoasted.cast());
     }
 }
 
 /// Extract and validate a vector datum into a fresh buffer.
-///
-/// The allocation-reusing form is [`extract_vector_into`]; this wrapper is for
-/// the single-row caller (the foreground insert), where one allocation per row
-/// does not justify a scratch buffer.
 pub unsafe fn extract_vector(datum: pg_sys::Datum, expected_dim: usize) -> Vec<f32> {
     let mut vector = Vec::with_capacity(expected_dim);
     extract_vector_into(datum, expected_dim, &mut vector);
@@ -664,12 +538,6 @@ pub unsafe fn extract_vector(datum: pg_sys::Datum, expected_dim: usize) -> Vec<f
 
 /// Append one vector to the index — the shared path for `aminsert` and the
 /// heap scan of `ambuild`.
-///
-/// `meta` is the meta page the caller already parsed; taking it as an argument
-/// rather than re-fetching it removes one page read and one rkyv parse per row
-/// from the foreground path.
-///
-/// Returns the segment id the entry landed in.
 pub unsafe fn insert_entry(
     index: &PgRelation,
     heap_tid: ItemPointer,
@@ -679,21 +547,13 @@ pub unsafe fn insert_entry(
     meta: &AgentVecMetaPage,
     building: bool,
 ) -> u64 {
-    // Vectors are stored in the representation the distance function expects:
-    // cosine distance is computed on unit vectors (see `distance_cosine`),
-    // while L2 and inner product use the vector as given.
     let mut stored = vector.to_vec();
     if distance_type == DistanceType::Cosine {
         preprocess_cosine(&mut stored);
     }
     let max_rows = options.get_hot_segment_max_rows();
-    // The FLAT entry framing is only needed by the FLAT branch below; building
-    // it on the HNSW path was pure per-row allocation and copying.
     let mut flat_entry: Option<Vec<u8>> = None;
 
-    // Bounded retry loop: covers initial pool creation, sealing a full
-    // segment, and retrying when a concurrent seal closes the chosen segment
-    // before we acquire its lock.
     let mut refreshed: Option<AgentVecMetaPage> = None;
     for _attempt in 0..8 {
         let meta = refreshed.as_ref().unwrap_or(meta);
@@ -716,18 +576,13 @@ pub unsafe fn insert_entry(
             );
         }
 
-        // The directory copy of the count may lag; the header is authoritative.
         let header = AgentVecSegmentHeader::load(index, hot.header);
         if header.state() != SegmentState::Published {
-            // Segment was sealed concurrently: reload the pool and retry.
             invalidate_hot_pool_cache();
             refreshed = Some(AgentVecMetaPage::fetch(index));
             continue;
         }
         if header.num_entries >= max_rows {
-            // Sealing republishes the directory and therefore refreshes the
-            // pool on the next attempt, which is how the writer moves on to a
-            // sibling segment instead of re-reading a stale pool.
             seal_hot_and_open_new(index, hot.segment_id);
             refreshed = Some(AgentVecMetaPage::fetch(index));
             continue;
@@ -753,14 +608,6 @@ pub unsafe fn insert_entry(
             return hot.segment_id;
         }
 
-        // HNSW: append into the embedded hnswsq region, then bump the
-        // segment's counter.  `stored` is already cosine-normalized where the
-        // metric requires it, matching hnswsq's own insert convention.  The
-        // whole insert runs in a per-insert memory context like hnswsq's
-        // aminsert: the search pallocs one element-sized buffer per neighbor it
-        // loads (the hnswsq insert path frees them with its per-insert
-        // context), and without the reset they accumulate ~100 KB/row in bulk
-        // builds.
         let mut insert_ctx = pgrx::PgMemoryContexts::new("agentvec hnsw insert temporary context");
         let inserted = insert_ctx.switch_to(|_| {
             let base = hot.code_root.block_number;
@@ -797,114 +644,185 @@ pub unsafe fn insert_entry(
     error!("agentvec: could not resolve a HOT segment to insert into");
 }
 
-/// Reads the exact heap vector of a live row — the conversion source for
-/// calibrated HOT layouts, whose inline bytes clamp, and for the exact rerank.
+/// Heap vector fetcher supporting two distinct MVCC contracts (`AV-07`):
 ///
-/// The heap relation is opened once (or borrowed from the active index scan's
-/// `heapRelation`) and one `TTSOpsBufferHeapTuple` slot is reused for every
-/// row, because the callers are bulk readers: a bounded scan exact-reranks up
-/// to `search_candidates` scattered rows and consolidation walks a whole
-/// segment.
+/// 1. **Query-scan exact rerank** ([`Self::from_scan`] + [`Self::fetch_with`]):
+///    Uses PostgreSQL's Table AM `index_fetch_begin` / `index_fetch_tuple`
+///    against `(*scan).xs_snapshot` so HOT-updated chains (`LP_REDIRECT` ->
+///    live `HEAP_ONLY_TUPLE`) are traversed transparently and non-`ActiveSnapshot`
+///    cursor/SPI scans evaluate visibility against the scan's own snapshot.
+/// 2. **Background consolidation & compaction** ([`Self::new_for_consolidation`]
+///    + [`Self::fetch_for_consolidation`]):
+///    Uses `GetOldestNonRemovableTransactionId` + `heap_hot_search_buffer`
+///    with `SnapshotAnyData` and `HeapTupleSatisfiesVacuum`, preserving any
+///    HOT-chain tuple that is not `HEAPTUPLE_DEAD` (including `RECENTLY_DEAD`
+///    and `INSERT_IN_PROGRESS` tuples still needed by concurrent snapshots),
+///    copying the surviving tuple and releasing the heap buffer content lock
+///    before detoasting out-of-line TOAST values.
 pub struct HeapVectorReader {
     heap_rel: *mut pg_sys::RelationData,
     owns_heap_rel: bool,
     slot: *mut pg_sys::TupleTableSlot,
-    /// The heap tuple's attnum of the indexed vector column, from the index
-    /// catalog's `indkey` (agentvec supports exactly one indexed column).  A
-    /// buffer-heap-tuple slot deforms with ITS descriptor, so it must be the
-    /// heap relation's descriptor, and the attnum must be the vector's position
-    /// in the heap tuple.
+    fetch_scan: *mut pg_sys::IndexFetchTableData,
+    snapshot: pg_sys::Snapshot,
+    consolidation_slot: *mut pg_sys::TupleTableSlot,
+    oldest_xmin: pg_sys::TransactionId,
     attnum: i32,
     dim: usize,
     distance_type: DistanceType,
 }
 
 impl HeapVectorReader {
-    pub unsafe fn new(index: &PgRelation, dim: usize, distance_type: DistanceType) -> Self {
+    /// Construct a scan-mode reader opening the heap relation directly and
+    /// evaluating visibility against `snapshot` (defaults to `GetActiveSnapshot()`
+    /// if `snapshot` is null).
+    pub unsafe fn new_with_snapshot(
+        index: &PgRelation,
+        dim: usize,
+        distance_type: DistanceType,
+        snapshot: pg_sys::Snapshot,
+    ) -> Self {
+        let heap_rel = pg_sys::table_open(
+            (*(*index.as_ptr()).rd_index).indrelid,
+            pg_sys::AccessShareLock as pg_sys::LOCKMODE,
+        );
+        Self::build_scan_reader(heap_rel, true, index, dim, distance_type, snapshot)
+    }
+
+    /// Construct a scan-mode reader from an `IndexScanDesc`, borrowing
+    /// `(*scan).heapRelation` when non-null and binding `(*scan).xs_snapshot`.
+    pub unsafe fn from_scan(
+        scan: pg_sys::IndexScanDesc,
+        index: &PgRelation,
+        dim: usize,
+        distance_type: DistanceType,
+    ) -> Self {
+        let snapshot = (*scan).xs_snapshot;
+        if !(*scan).heapRelation.is_null() {
+            Self::build_scan_reader(
+                (*scan).heapRelation,
+                false,
+                index,
+                dim,
+                distance_type,
+                snapshot,
+            )
+        } else {
+            Self::new_with_snapshot(index, dim, distance_type, snapshot)
+        }
+    }
+
+    unsafe fn build_scan_reader(
+        heap_rel: pg_sys::Relation,
+        owns_heap_rel: bool,
+        index: &PgRelation,
+        dim: usize,
+        distance_type: DistanceType,
+        snapshot: pg_sys::Snapshot,
+    ) -> Self {
+        let rd_index = (*index.as_ptr()).rd_index;
+        let attnum = *(*rd_index).indkey.values.as_ptr() as i32;
+        let slot =
+            pg_sys::MakeSingleTupleTableSlot((*heap_rel).rd_att, &pg_sys::TTSOpsBufferHeapTuple);
+        let begin_fn = (*(*heap_rel).rd_tableam)
+            .index_fetch_begin
+            .expect("tableam index_fetch_begin");
+        let fetch_scan = begin_fn(heap_rel);
+        Self {
+            heap_rel,
+            owns_heap_rel,
+            slot,
+            fetch_scan,
+            snapshot,
+            consolidation_slot: std::ptr::null_mut(),
+            oldest_xmin: pg_sys::InvalidTransactionId,
+            attnum,
+            dim,
+            distance_type,
+        }
+    }
+
+    /// Construct a horizon-safe reader for HOT->WARM consolidation and
+    /// WARM->WARM/COLD compaction (`AV-07` Part B).
+    pub unsafe fn new_for_consolidation(
+        index: &PgRelation,
+        dim: usize,
+        distance_type: DistanceType,
+    ) -> Self {
         let heap_rel = pg_sys::table_open(
             (*(*index.as_ptr()).rd_index).indrelid,
             pg_sys::AccessShareLock as pg_sys::LOCKMODE,
         );
         let rd_index = (*index.as_ptr()).rd_index;
         let attnum = *(*rd_index).indkey.values.as_ptr() as i32;
-        let slot =
-            pg_sys::MakeSingleTupleTableSlot((*heap_rel).rd_att, &pg_sys::TTSOpsBufferHeapTuple);
+        let consolidation_slot =
+            pg_sys::MakeSingleTupleTableSlot((*heap_rel).rd_att, &pg_sys::TTSOpsHeapTuple);
+        let oldest_xmin = pg_sys::GetOldestNonRemovableTransactionId(heap_rel);
         Self {
             heap_rel,
             owns_heap_rel: true,
-            slot,
+            slot: std::ptr::null_mut(),
+            fetch_scan: std::ptr::null_mut(),
+            snapshot: std::ptr::null_mut(),
+            consolidation_slot,
+            oldest_xmin,
             attnum,
             dim,
             distance_type,
         }
     }
 
-    /// Construct a reader borrowing an already-open `heap_rel` (such as
-    /// `(*scan).heapRelation` during an index scan), avoiding a redundant
-    /// `table_open`/`table_close` lock round-trip per scan or batch.
-    pub unsafe fn from_heap_rel(
-        heap_rel: pg_sys::Relation,
-        index: &PgRelation,
-        dim: usize,
-        distance_type: DistanceType,
-    ) -> Self {
-        let rd_index = (*index.as_ptr()).rd_index;
-        let attnum = *(*rd_index).indkey.values.as_ptr() as i32;
-        let slot =
-            pg_sys::MakeSingleTupleTableSlot((*heap_rel).rd_att, &pg_sys::TTSOpsBufferHeapTuple);
-        Self {
-            heap_rel,
-            owns_heap_rel: false,
-            slot,
-            attnum,
-            dim,
-            distance_type,
-        }
-    }
-
-    /// Vector dimensions the index was built with.
     pub fn dim(&self) -> usize {
         self.dim
     }
 
-    /// Run `f` on the live row's vector **while its page is pinned**, so an
-    /// inline vector is consumed in place and nothing is copied.
-    ///
-    /// Returns `None` when the row is not visible to the active snapshot —
-    /// deleted, or updated away while the caller was working.  The slice handed
-    /// to `f` lives in the pinned page, or in a detoasted copy this call owns and
-    /// frees, so `f` must not retain it: the signature is the only thing keeping
-    /// that safe, which is why this returns a value instead of a slice.
-    ///
-    /// A vector that fits the tuple is stored inline (768-d measures 3 KB), so
-    /// `pg_detoast_datum` hands back the page pointer and the rerank reads the
-    /// bytes exactly once.  Only an external or compressed datum costs a copy,
-    /// and then it is one — the old `fetch_into` copied a second time into a
-    /// scratch buffer that the distance function read immediately after.
+    /// Traverse the HOT chain at `tid` via the Table AM (`index_fetch_tuple`)
+    /// using the scan's snapshot (`(*scan).xs_snapshot`), invoking `f` on the
+    /// visible tuple's vector slice while the buffer remains pinned (`AV-07` Part A).
     pub unsafe fn fetch_with<R>(
         &self,
         tid: pg_sys::ItemPointerData,
         f: impl FnOnce(&[f32]) -> R,
     ) -> Option<R> {
-        let mut htup: pg_sys::HeapTupleData = std::mem::zeroed();
-        // PG18's heap_fetch reads the TID from the tuple's t_self.
-        htup.t_self = tid;
-        let mut buffer: pg_sys::Buffer = 0;
-        if !pg_sys::heap_fetch(
-            self.heap_rel,
-            pg_sys::GetActiveSnapshot(),
-            &mut htup,
-            &mut buffer,
-            true,
-        ) {
+        debug_assert!(!self.fetch_scan.is_null() && !self.slot.is_null());
+        let snapshot = if !self.snapshot.is_null() {
+            self.snapshot
+        } else {
+            pg_sys::GetActiveSnapshot()
+        };
+        if snapshot.is_null() {
             return None;
         }
-        // Transfer OUR heap_fetch pin to the slot (ExecStorePinnedBufferHeapTuple,
-        // transfer_pin=true): plain ExecStoreBufferHeapTuple pins the buffer
-        // AGAIN in PG17.11+/PG18, and the clear below then releases only that
-        // second pin — leaking the heap_fetch pin (one per fetched candidate,
-        // "resource was not closed" warnings at statement end).
-        pg_sys::ExecStorePinnedBufferHeapTuple(&mut htup, self.slot, buffer);
+        let table_am = &*(*self.heap_rel).rd_tableam;
+        let fetch_tuple = table_am
+            .index_fetch_tuple
+            .expect("tableam index_fetch_tuple");
+        let reset_fetch = table_am
+            .index_fetch_reset
+            .expect("tableam index_fetch_reset");
+
+        let mut tid_copy = tid;
+        let mut call_again = false;
+        let mut all_dead = false;
+        loop {
+            let found = fetch_tuple(
+                self.fetch_scan,
+                &mut tid_copy,
+                snapshot,
+                self.slot,
+                &mut call_again,
+                &mut all_dead,
+            );
+            if found {
+                break;
+            }
+            if !call_again {
+                pg_sys::ExecClearTuple(self.slot);
+                reset_fetch(self.fetch_scan);
+                return None;
+            }
+        }
+
         let mut isnull = false;
         let datum = pg_sys::slot_getattr(self.slot, self.attnum, &mut isnull);
         let out = if isnull {
@@ -913,38 +831,31 @@ impl HeapVectorReader {
             let raw = datum.cast_mut_ptr::<pg_sys::varlena>();
             let detoasted = pg_sys::pg_detoast_datum(raw);
             let pg_vec = detoasted.cast::<PgVectorInternal>();
-            let dim = (*pg_vec).dim as usize;
+            let slice = (*pg_vec).to_slice();
+            let dim = slice.len();
             if dim != self.dim {
-                // Free first: `error!` does not return.
                 if detoasted != raw {
                     pg_sys::pfree(detoasted.cast());
                 }
                 pg_sys::ExecClearTuple(self.slot);
+                reset_fetch(self.fetch_scan);
                 error!(
                     "agentvec: vector has {} dimensions, index expects {}",
                     dim, self.dim
                 );
             }
-            let r = f((*pg_vec).to_slice());
+            let r = f(slice);
             if detoasted != raw {
                 pg_sys::pfree(detoasted.cast());
             }
             Some(r)
         };
-        // Release the slot's pin (the transferred heap_fetch pin) explicitly,
-        // leaving the slot empty for the next row.
         pg_sys::ExecClearTuple(self.slot);
+        reset_fetch(self.fetch_scan);
         out
     }
 
-    /// Copy the live row's vector into `out` (reusing its allocation) and
-    /// return `true`; `false` when the row is not visible to the active
-    /// snapshot.
-    ///
-    /// Kept for the callers that need the entries as values — cosine, whose
-    /// stored vector has to be normalised before the distance is taken and so
-    /// cannot be read straight off a read-only page, and consolidation, which
-    /// needs the vector across two passes.  Everything else uses [`fetch_with`].
+    /// Copy the visible row's vector into `out` (normalizing for Cosine).
     pub unsafe fn fetch_into(&self, tid: pg_sys::ItemPointerData, out: &mut Vec<f32>) -> bool {
         self.fetch_with(tid, |values| {
             out.clear();
@@ -956,31 +867,127 @@ impl HeapVectorReader {
         .is_some()
     }
 
-    /// Prefetch the heap pages a batch of candidates is about to read.
+    /// Horizon-safe HOT-chain vector fetch for consolidation and compaction
+    /// (`AV-07` Part B).
     ///
-    /// The candidates are scattered heap tids, so their reads are independent:
-    /// issuing the prefetches up front lets the storage layer work on them in
-    /// parallel instead of the scan stalling on one page at a time.  Prefetching
-    /// is advisory — a page that arrives late (or is already cached) only costs
-    /// the call.  Hand the tids over in physical order (the rerank sorts them)
-    /// so the window covers the pages that are read next.
+    /// Preserves any row whose HOT chain contains at least one non-`HEAPTUPLE_DEAD`
+    /// tuple relative to `self.oldest_xmin` (preferring `HEAPTUPLE_LIVE` when
+    /// present, otherwise the newest surviving version), copies the heap tuple,
+    /// releases the heap buffer lock **before** detoasting, and writes the
+    /// vector (normalized for Cosine) into `out`.
+    pub unsafe fn fetch_for_consolidation(
+        &self,
+        root_tid: pg_sys::ItemPointerData,
+        out: &mut Vec<f32>,
+    ) -> bool {
+        debug_assert!(!self.consolidation_slot.is_null());
+        if !pgrx::itemptr::item_pointer_is_valid(&root_tid) {
+            return false;
+        }
+        let blkno = pgrx::itemptr::item_pointer_get_block_number(&root_tid);
+        let nblocks = pg_sys::RelationGetNumberOfBlocksInFork(
+            self.heap_rel,
+            pg_sys::ForkNumber::MAIN_FORKNUM,
+        );
+        if blkno >= nblocks {
+            return false;
+        }
+
+        let buf = pg_sys::ReadBufferExtended(
+            self.heap_rel,
+            pg_sys::ForkNumber::MAIN_FORKNUM,
+            blkno,
+            pg_sys::ReadBufferMode::RBM_NORMAL,
+            crate::util::buffer::current_buffer_access_strategy(),
+        );
+        pg_sys::LockBuffer(buf, pg_sys::BUFFER_LOCK_SHARE as i32);
+
+        let mut search_tid = root_tid;
+        let mut htup: pg_sys::HeapTupleData = std::mem::zeroed();
+        let mut all_dead = false;
+        let mut first_call = true;
+        let mut chosen_copy: pg_sys::HeapTuple = std::ptr::null_mut();
+        let mut chosen_is_live = false;
+
+        while pg_sys::heap_hot_search_buffer(
+            &mut search_tid,
+            self.heap_rel,
+            buf,
+            std::ptr::addr_of_mut!(pg_sys::SnapshotAnyData),
+            &mut htup,
+            &mut all_dead,
+            first_call,
+        ) {
+            first_call = false;
+            let htsv = pg_sys::HeapTupleSatisfiesVacuum(&mut htup, self.oldest_xmin, buf);
+            if htsv == pg_sys::HTSV_Result::HEAPTUPLE_DEAD {
+                continue;
+            }
+            let is_live = htsv == pg_sys::HTSV_Result::HEAPTUPLE_LIVE;
+            // Prefer HEAPTUPLE_LIVE over transient states; among equal priority
+            // pick the latest version in the HOT chain.
+            if chosen_copy.is_null() || is_live || !chosen_is_live {
+                if !chosen_copy.is_null() {
+                    pg_sys::heap_freetuple(chosen_copy);
+                }
+                chosen_copy = pg_sys::heap_copytuple(&mut htup);
+                chosen_is_live = is_live;
+            }
+        }
+
+        // Release the heap buffer lock + pin BEFORE detoasting so external TOAST
+        // fetches never hold a heap buffer content lock.
+        pg_sys::UnlockReleaseBuffer(buf);
+
+        if chosen_copy.is_null() {
+            return false;
+        }
+
+        // Hand ownership of `chosen_copy` to `consolidation_slot` (`shouldFree = true`).
+        pg_sys::ExecStoreHeapTuple(chosen_copy, self.consolidation_slot, true);
+        let mut isnull = false;
+        let datum = pg_sys::slot_getattr(self.consolidation_slot, self.attnum, &mut isnull);
+        if isnull {
+            pg_sys::ExecClearTuple(self.consolidation_slot);
+            return false;
+        }
+
+        let raw = datum.cast_mut_ptr::<pg_sys::varlena>();
+        let detoasted = pg_sys::pg_detoast_datum(raw);
+        let pg_vec = detoasted.cast::<PgVectorInternal>();
+        let slice = (*pg_vec).to_slice();
+        let valid = slice.len() == self.dim && slice.iter().all(|v| v.is_finite());
+        if !valid {
+            let got_dim = slice.len();
+            if detoasted != raw {
+                pg_sys::pfree(detoasted.cast());
+            }
+            pg_sys::ExecClearTuple(self.consolidation_slot);
+            error!(
+                "agentvec: invalid heap vector during consolidation (dim {}, expected {})",
+                got_dim, self.dim
+            );
+        }
+        out.clear();
+        out.extend_from_slice(slice);
+        if detoasted != raw {
+            pg_sys::pfree(detoasted.cast());
+        }
+        pg_sys::ExecClearTuple(self.consolidation_slot);
+        if self.distance_type == DistanceType::Cosine {
+            preprocess_cosine(out);
+        }
+        true
+    }
+
+    /// Prefetch the heap pages a batch of candidates is about to read.
     pub unsafe fn prefetch(&self, tids: impl Iterator<Item = ItemPointer>) {
-        // Neon's storage layer keeps its own local file cache and its prefetch
-        // path does not carry the per-page LSN bookkeeping the shared-buffer
-        // machinery expects: prefetching there panics the background writer
-        // ("[NEON_SMGR] Page N of relation ... is evicted with zero LSN").  The
-        // rerank still reads through the buffer manager, just without
-        // read-ahead — which is why it also walks the tids in physical order.
         #[cfg(feature = "neon")]
         {
             let _ = (self, tids);
         }
         #[cfg(not(feature = "neon"))]
         {
-            // The relation must be the *heap*: the index only stores tids, and
-            // `PrefetchBuffer` raises when a block lies beyond the end of the
-            // relation it is given.  Blocks past the current end (a tid whose
-            // row was removed by a rewrite) are skipped for the same reason.
             let nblocks = pg_sys::RelationGetNumberOfBlocksInFork(
                 self.heap_rel,
                 pg_sys::ForkNumber::MAIN_FORKNUM,
@@ -1001,8 +1008,20 @@ impl HeapVectorReader {
 impl Drop for HeapVectorReader {
     fn drop(&mut self) {
         unsafe {
-            pg_sys::ExecClearTuple(self.slot);
-            pg_sys::ExecDropSingleTupleTableSlot(self.slot);
+            if !self.slot.is_null() {
+                pg_sys::ExecClearTuple(self.slot);
+                pg_sys::ExecDropSingleTupleTableSlot(self.slot);
+            }
+            if !self.fetch_scan.is_null() {
+                let end_fn = (*(*self.heap_rel).rd_tableam)
+                    .index_fetch_end
+                    .expect("tableam index_fetch_end");
+                end_fn(self.fetch_scan);
+            }
+            if !self.consolidation_slot.is_null() {
+                pg_sys::ExecClearTuple(self.consolidation_slot);
+                pg_sys::ExecDropSingleTupleTableSlot(self.consolidation_slot);
+            }
             if self.owns_heap_rel {
                 pg_sys::table_close(self.heap_rel, pg_sys::AccessShareLock as pg_sys::LOCKMODE);
             }

@@ -150,6 +150,32 @@ pub unsafe fn new_buffer(index: pg_sys::Relation) -> pg_sys::Buffer {
     buf
 }
 
+/// Allocate a single graph page, recycling a reclaimed FSM block first (`AV-19`).
+pub unsafe fn new_buffer_recyclable(index: pg_sys::Relation) -> pg_sys::Buffer {
+    let nblocks =
+        pg_sys::RelationGetNumberOfBlocksInFork(index, pg_sys::ForkNumber::MAIN_FORKNUM);
+    loop {
+        let blk = pg_sys::GetFreeIndexPage(index);
+        if blk == pg_sys::InvalidBlockNumber || blk >= nblocks {
+            break;
+        }
+        let buf = pg_sys::ReadBufferExtended(
+            index,
+            pg_sys::ForkNumber::MAIN_FORKNUM,
+            blk,
+            pg_sys::ReadBufferMode::RBM_NORMAL,
+            crate::util::buffer::current_buffer_access_strategy(),
+        );
+        pg_sys::LockBuffer(buf, pg_sys::BUFFER_LOCK_EXCLUSIVE as i32);
+        let page = pg_sys::BufferGetPage(buf);
+        if crate::util::page::is_recyclable_free_page(page) {
+            return buf;
+        }
+        pg_sys::UnlockReleaseBuffer(buf);
+    }
+    new_buffer(index)
+}
+
 /// `HnswInitPage`: initialize a page's header and special area.
 pub unsafe fn init_page(buf: pg_sys::Buffer, page: pg_sys::Page) {
     pg_sys::PageInit(
@@ -611,24 +637,25 @@ pub unsafe fn create_meta_page(
     precision: HnswPrecision,
     calibration: crate::util::ItemPointer,
 ) {
-    // The metapage must land exactly at `base`, the region's first block.
-    // `new_buffer` extends the relation (the caller holds the extension lock,
-    // so the size check and the extension are atomic with respect to other
-    // extenders); the assert turns any base/end mismatch into a clear panic
-    // instead of a misplaced region.  (RBM_ZERO_AND_LOCK is deliberately not
-    // used: on an empty relation it takes PG18's ExtendBufferedRelShared
-    // path, which errors with "unexpected data beyond EOF".)
-    assert_eq!(
-        pg_sys::RelationGetNumberOfBlocksInFork(index, pg_sys::ForkNumber::MAIN_FORKNUM),
-        base,
-        "hnswsq: region base does not match the relation end",
-    );
-    let buf = new_buffer(index);
-    assert_eq!(
-        pg_sys::BufferGetBlockNumber(buf),
-        base,
-        "hnswsq: metapage did not land at region base"
-    );
+    let nblocks =
+        pg_sys::RelationGetNumberOfBlocksInFork(index, pg_sys::ForkNumber::MAIN_FORKNUM);
+    let buf = if base < nblocks {
+        let b = pg_sys::ReadBuffer(index, base);
+        pg_sys::LockBuffer(b, pg_sys::BUFFER_LOCK_EXCLUSIVE as i32);
+        b
+    } else {
+        assert_eq!(
+            nblocks, base,
+            "hnswsq: region base does not match the relation end"
+        );
+        let b = new_buffer(index);
+        assert_eq!(
+            pg_sys::BufferGetBlockNumber(b),
+            base,
+            "hnswsq: metapage did not land at region base"
+        );
+        b
+    };
     let page = pg_sys::BufferGetPage(buf);
     init_page(buf, page);
 
@@ -647,7 +674,6 @@ pub unsafe fn create_meta_page(
     (*metap).calibration_blkno = calibration.block_number;
     (*metap).calibration_offno = calibration.offset;
 
-    // pd_lower sits right past the metapage struct, as in pgvector.
     let header = page.cast::<pg_sys::PageHeaderData>();
     (*header).pd_lower = (pg_sys::MAXALIGN(std::mem::offset_of!(pg_sys::PageHeaderData, pd_linp))
         + std::mem::size_of::<MetaPageData>()) as u16;
@@ -656,15 +682,8 @@ pub unsafe fn create_meta_page(
     pg_sys::UnlockReleaseBuffer(buf);
 }
 
-/// Initialize a fresh hnswsq region: the metapage at `base`, the head/insert
-/// page at `base + 1` (pgvector's `HNSW_HEAD_BLKNO` convention), and the
-/// metapage's `insert_page` pointing at it.  Without the pre-created head
-/// page the first insert would meet a raw zeroed extension page, whose
-/// `pd_lower - pd_upper` free space is 0, and fall off the end of the
-/// page-packing loop onto an uninitialized page header.
-///
-/// The caller must hold the relation extension lock across the whole call
-/// (both pages are obtained by extension and must land at `base`/`base + 1`).
+/// Initialize a fresh hnswsq region at `[base, base + 1]` (`AV-19`: supports
+/// both relation extension at EOF and reclaimed 2-block extents).
 pub unsafe fn init_region(
     index: pg_sys::Relation,
     base: pg_sys::BlockNumber,
@@ -684,12 +703,21 @@ pub unsafe fn init_region(
         calibration,
     );
 
-    let buf = new_buffer(index);
-    assert_eq!(
-        pg_sys::BufferGetBlockNumber(buf),
-        base + 1,
-        "hnswsq: head page did not land at region base + 1"
-    );
+    let nblocks =
+        pg_sys::RelationGetNumberOfBlocksInFork(index, pg_sys::ForkNumber::MAIN_FORKNUM);
+    let buf = if base + 1 < nblocks {
+        let b = pg_sys::ReadBuffer(index, base + 1);
+        pg_sys::LockBuffer(b, pg_sys::BUFFER_LOCK_EXCLUSIVE as i32);
+        b
+    } else {
+        let b = new_buffer(index);
+        assert_eq!(
+            pg_sys::BufferGetBlockNumber(b),
+            base + 1,
+            "hnswsq: head page did not land at region base + 1"
+        );
+        b
+    };
     init_page(buf, pg_sys::BufferGetPage(buf));
     pg_sys::MarkBufferDirty(buf);
     pg_sys::UnlockReleaseBuffer(buf);
@@ -699,11 +727,21 @@ pub unsafe fn init_region(
     let mpage = pg_sys::BufferGetPage(mpage_buf);
     let metap = page_get_meta(mpage);
     (*metap).insert_page = base + 1;
-    // The graph chain starts at the head page too (the standalone build
-    // records it the same way; vacuum walks it).
     (*metap).graph_head = base + 1;
     pg_sys::MarkBufferDirty(mpage_buf);
     pg_sys::UnlockReleaseBuffer(mpage_buf);
+
+    if (*(*index).rd_rel).relpersistence
+        == pg_sys::RELPERSISTENCE_PERMANENT as std::os::raw::c_char
+    {
+        pg_sys::log_newpage_range(
+            index,
+            pg_sys::ForkNumber::MAIN_FORKNUM,
+            base,
+            base + 2,
+            true,
+        );
+    }
 }
 
 /// Record the SQ8 calibration chain pointer in the metapage (build mode:
@@ -812,6 +850,18 @@ pub unsafe fn load_element_from_tuple(
     load_vec: bool,
     vec_bytes: usize,
 ) {
+    load_element_from_tuple_with_arena(element, etup, load_heaptid, load_vec, vec_bytes, None);
+}
+
+/// Arena-backed variant of [`load_element_from_tuple`] (`AV-28a`).
+pub unsafe fn load_element_from_tuple_with_arena(
+    element: *mut Element,
+    etup: *mut ElementTupleData,
+    load_heaptid: bool,
+    load_vec: bool,
+    vec_bytes: usize,
+    vec_arena: Option<&mut ByteArena>,
+) {
     (*element).level = (*etup).level;
     (*element).deleted = (*etup).deleted;
     (*element).version = (*etup).version;
@@ -827,21 +877,20 @@ pub unsafe fn load_element_from_tuple(
         }
     }
 
-    if load_vec {
-        // datumCopy equivalent: the encoded vector is copied out so the
-        // caller never holds the page lock while using it.  In plain cargo
-        // unit tests pgrx FFI calls panic off the main thread, so the copy
-        // leaks a Box instead (pg_test runs and production use palloc, which
-        // the caller's memory-context reset frees).
-        // Plain cargo unit tests run on non-main threads where pgrx FFI
-        // calls panic; the pg_test suite runs inside the backend where
-        // palloc is correct.  Both compile with cfg(test) during `cargo
-        // pgrx test`, so the unit-test path takes the leak-forever Box
-        // (test processes are short-lived).
-        #[cfg(test)]
-        let p = Box::into_raw(vec![0u8; vec_bytes].into_boxed_slice()) as *mut u8;
-        #[cfg(not(test))]
-        let p = pg_sys::palloc(vec_bytes).cast::<u8>();
+    if load_vec && vec_bytes > 0 {
+        let p = match vec_arena {
+            Some(arena) => arena.alloc(vec_bytes),
+            None => {
+                #[cfg(test)]
+                {
+                    Box::into_raw(vec![0u8; vec_bytes].into_boxed_slice()) as *mut u8
+                }
+                #[cfg(not(test))]
+                {
+                    pg_sys::palloc(vec_bytes).cast::<u8>()
+                }
+            }
+        };
         std::ptr::copy_nonoverlapping(
             etup.cast::<u8>().add(ELEMENT_TUPLE_VECTOR_OFFSET),
             p,
@@ -935,7 +984,7 @@ pub unsafe fn encoded_distance(
 pub unsafe fn load_element_impl(
     blkno: pg_sys::BlockNumber,
     offno: pg_sys::OffsetNumber,
-    mut distance: Option<&mut f32>,
+    distance: Option<&mut f32>,
     q: Option<&[f32]>,
     index: pg_sys::Relation,
     support: &Support,
@@ -945,15 +994,44 @@ pub unsafe fn load_element_impl(
     element: Option<*mut Element>,
     store: Option<&mut ElementArena>,
 ) -> Option<*mut Element> {
+    load_element_impl_with_arena(
+        blkno,
+        offno,
+        distance,
+        q,
+        index,
+        support,
+        load_vec,
+        max_distance,
+        qstate,
+        element,
+        store,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn load_element_impl_with_arena(
+    blkno: pg_sys::BlockNumber,
+    offno: pg_sys::OffsetNumber,
+    mut distance: Option<&mut f32>,
+    q: Option<&[f32]>,
+    index: pg_sys::Relation,
+    support: &Support,
+    load_vec: bool,
+    max_distance: Option<f32>,
+    qstate: Option<&Sq8QueryState>,
+    element: Option<*mut Element>,
+    store: Option<&mut ElementArena>,
+    vec_arena: Option<&mut ByteArena>,
+) -> Option<*mut Element> {
     let vec_bytes = support.codec.vector_bytes();
 
-    // Read vector
     let buf = pg_sys::ReadBuffer(index, blkno);
     pg_sys::LockBuffer(buf, pg_sys::BUFFER_LOCK_SHARE as i32);
     let page = pg_sys::BufferGetPage(buf);
 
     let etup = PageGetItem(page, PageGetItemId(page, offno)).cast::<ElementTupleData>();
-
     debug_assert_eq!((*etup).type_, ELEMENT_TUPLE_TYPE);
 
     if (*etup).deleted != 0 {
@@ -961,7 +1039,6 @@ pub unsafe fn load_element_impl(
         error!("cannot load deleted element");
     }
 
-    // Calculate distance
     if let Some(d) = distance.as_deref_mut() {
         *d = match q {
             None => 0.0,
@@ -975,7 +1052,6 @@ pub unsafe fn load_element_impl(
         };
     }
 
-    // Load element (only when admitted)
     let admitted = match distance.as_deref() {
         None => true,
         Some(d) => match max_distance {
@@ -995,7 +1071,7 @@ pub unsafe fn load_element_impl(
         };
         (*eptr).blkno = blkno;
         (*eptr).offno = offno;
-        load_element_from_tuple(eptr, etup, true, load_vec, vec_bytes);
+        load_element_from_tuple_with_arena(eptr, etup, true, load_vec, vec_bytes, vec_arena);
         Some(eptr)
     } else {
         None
@@ -1017,7 +1093,32 @@ pub unsafe fn load_element(
     max_distance: Option<f32>,
     qstate: Option<&Sq8QueryState>,
 ) {
-    let _ = load_element_impl(
+    load_element_with_arena(
+        element,
+        distance,
+        q,
+        index,
+        support,
+        load_vec,
+        max_distance,
+        qstate,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn load_element_with_arena(
+    element: *mut Element,
+    distance: Option<&mut f32>,
+    q: Option<&[f32]>,
+    index: pg_sys::Relation,
+    support: &Support,
+    load_vec: bool,
+    max_distance: Option<f32>,
+    qstate: Option<&Sq8QueryState>,
+    vec_arena: Option<&mut ByteArena>,
+) {
+    let _ = load_element_impl_with_arena(
         (*element).blkno,
         (*element).offno,
         distance,
@@ -1029,6 +1130,7 @@ pub unsafe fn load_element(
         qstate,
         Some(element),
         None,
+        vec_arena,
     );
 }
 
@@ -1105,11 +1207,25 @@ pub unsafe fn entry_candidate(
     load_vec: bool,
     qstate: Option<&Sq8QueryState>,
 ) -> SearchCandidate {
+    entry_candidate_with_arena(base, entry_point, q, index, support, load_vec, qstate, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn entry_candidate_with_arena(
+    base: *mut u8,
+    entry_point: *mut Element,
+    q: Option<&[f32]>,
+    index: Option<pg_sys::Relation>,
+    support: &Support,
+    load_vec: bool,
+    qstate: Option<&Sq8QueryState>,
+    vec_arena: Option<&mut ByteArena>,
+) -> SearchCandidate {
     let distance = match index {
         None => get_element_distance(base, entry_point, q.unwrap_or(&[]), support, qstate),
         Some(index) => {
             let mut distance = 0.0f32;
-            load_element(
+            load_element_with_arena(
                 entry_point,
                 Some(&mut distance),
                 q,
@@ -1118,6 +1234,7 @@ pub unsafe fn entry_candidate(
                 load_vec,
                 None,
                 qstate,
+                vec_arena,
             );
             distance
         }
@@ -1391,11 +1508,90 @@ impl Drop for ElementArena {
 /// `elements` owns the on-disk elements materialized by the search, keeping
 /// the candidates' pointers alive for as long as the caller uses the result
 /// (pgvector frees them with the same context reset that frees the result).
+/// Fixed-chunk 8-byte-aligned byte bump arena for materialized candidate
+/// vectors (`AV-28a`).
+pub struct ByteArena {
+    chunks: Vec<(*mut u8, usize)>,
+    next: usize,
+    bytes_used: usize,
+}
+
+const BYTE_ARENA_CHUNK: usize = 64 * 1024;
+const BYTE_ARENA_ALIGN: usize = 8;
+
+impl ByteArena {
+    pub fn new() -> Self {
+        Self {
+            chunks: Vec::new(),
+            next: BYTE_ARENA_CHUNK,
+            bytes_used: 0,
+        }
+    }
+
+    pub fn alloc(&mut self, size: usize) -> *mut u8 {
+        let aligned = size.max(1).div_ceil(BYTE_ARENA_ALIGN) * BYTE_ARENA_ALIGN;
+        let current_cap = self.chunks.last().map(|&(_, cap)| cap).unwrap_or(0);
+        if self.chunks.is_empty() || self.next + aligned > current_cap {
+            let cap = aligned.max(BYTE_ARENA_CHUNK);
+            let layout = std::alloc::Layout::from_size_align(cap, BYTE_ARENA_ALIGN).unwrap();
+            let p = unsafe { std::alloc::alloc_zeroed(layout) };
+            assert!(!p.is_null(), "out of memory allocating byte arena chunk");
+            self.chunks.push((p, cap));
+            self.next = 0;
+        }
+        let (base, _) = *self.chunks.last().unwrap();
+        let ptr = unsafe { base.add(self.next) };
+        self.next += aligned;
+        self.bytes_used += aligned;
+        ptr
+    }
+
+    pub fn bytes_used(&self) -> usize {
+        self.bytes_used
+    }
+
+    pub fn clear(&mut self) {
+        for (ptr, cap) in self.chunks.drain(..) {
+            let layout = std::alloc::Layout::from_size_align(cap, BYTE_ARENA_ALIGN).unwrap();
+            unsafe { std::alloc::dealloc(ptr, layout) };
+        }
+        self.next = BYTE_ARENA_CHUNK;
+        self.bytes_used = 0;
+    }
+
+    pub fn reset(&mut self) {
+        if self.chunks.is_empty() {
+            self.next = BYTE_ARENA_CHUNK;
+        } else {
+            for (ptr, cap) in self.chunks.drain(1..) {
+                let layout = std::alloc::Layout::from_size_align(cap, BYTE_ARENA_ALIGN).unwrap();
+                unsafe { std::alloc::dealloc(ptr, layout) };
+            }
+            if self.chunks[0].1 > BYTE_ARENA_CHUNK {
+                let (ptr, cap) = self.chunks.remove(0);
+                let layout = std::alloc::Layout::from_size_align(cap, BYTE_ARENA_ALIGN).unwrap();
+                unsafe { std::alloc::dealloc(ptr, layout) };
+                self.next = BYTE_ARENA_CHUNK;
+            } else {
+                self.next = 0;
+            }
+        }
+        self.bytes_used = 0;
+    }
+}
+
+impl Drop for ByteArena {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
 pub struct SearchScratch {
     pub unvisited: Vec<Unvisited>,
     pub tids: Vec<pg_sys::ItemPointerData>,
     pub local: Vec<Candidate>,
     pub elements: ElementArena,
+    pub vectors: ByteArena,
 }
 
 impl SearchScratch {
@@ -1405,7 +1601,25 @@ impl SearchScratch {
             tids: Vec::with_capacity(unvisited_capacity(m)),
             local: Vec::with_capacity(unvisited_capacity(m)),
             elements: ElementArena::new(),
+            vectors: ByteArena::new(),
         }
+    }
+
+    pub fn reset(&mut self) {
+        self.unvisited.clear();
+        if self.unvisited.capacity() > 4096 {
+            self.unvisited.shrink_to(256);
+        }
+        self.tids.clear();
+        if self.tids.capacity() > 4096 {
+            self.tids.shrink_to(256);
+        }
+        self.local.clear();
+        if self.local.capacity() > 4096 {
+            self.local.shrink_to(256);
+        }
+        self.elements.reset();
+        self.vectors.reset();
     }
 }
 
@@ -1547,7 +1761,7 @@ pub unsafe fn search_layer(
                         Some(f.distance)
                     };
                     let mut dist = 0.0f32;
-                    let Some(eptr) = load_element_impl(
+                    let Some(eptr) = load_element_impl_with_arena(
                         blkno,
                         offno,
                         Some(&mut dist),
@@ -1559,6 +1773,7 @@ pub unsafe fn search_layer(
                         qstate,
                         None,
                         Some(&mut scratch.elements),
+                        Some(&mut scratch.vectors),
                     ) else {
                         continue;
                     };
@@ -1977,7 +2192,7 @@ pub unsafe fn find_element_neighbors(
     };
 
     // Get entry point and level
-    let mut ep = vec![entry_candidate(
+    let mut ep = vec![entry_candidate_with_arena(
         base,
         entry_point,
         Some(decode.as_slice()),
@@ -1985,6 +2200,7 @@ pub unsafe fn find_element_neighbors(
         support,
         true,
         qstate.as_ref(),
+        Some(&mut scratch.vectors),
     )];
     let mut entry_level = (*entry_point).level as usize;
 

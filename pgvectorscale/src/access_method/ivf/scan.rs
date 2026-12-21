@@ -19,7 +19,7 @@ use crate::access_method::ivf::meta_page::{IvfMetaPage, IVF_STANDALONE_BASE};
 use crate::access_method::ivf::options::{IVF_PROBES, IVF_TOP_K};
 use crate::access_method::ivf::segment::{IvfListHeader, IvfSegmentList};
 use crate::access_method::ivf::simd::find_probe_lists;
-use crate::access_method::pg_vector::PgVectorInternal;
+use crate::access_method::pg_vector::{validate_vector_slice, PgVectorInternal};
 use crate::access_method::quantization::rabitq::{RabitqFastScan, RabitqQuantizer};
 use crate::util::buffer::AdvisoryLockGuard;
 use crate::util::ItemPointer;
@@ -42,8 +42,6 @@ impl PartialOrd for DistTid {
 
 impl Ord for DistTid {
     fn cmp(&self, other: &Self) -> Ordering {
-        // total_cmp gives a total order on f32 (incl. NaN); tiebreak by tid so
-        // Ord stays consistent with the derived PartialEq/Eq.
         self.dist
             .total_cmp(&other.dist)
             .then_with(|| self.tid.cmp(&other.tid))
@@ -54,6 +52,8 @@ impl Ord for DistTid {
 pub struct IvfScanState {
     /// Query vector (pre-processed, e.g. normalized for cosine)
     pub query: Vec<f32>,
+    /// True when a valid non-NULL query vector was provided
+    pub has_query: bool,
     /// Number of probes (lists to scan)
     pub probes: usize,
     /// Search results as (distance, heap_tid) pairs, sorted by distance
@@ -62,30 +62,43 @@ pub struct IvfScanState {
     pub result_index: usize,
     /// Whether results have been computed
     pub results_computed: bool,
+    /// Preallocated 1-slot ORDER BY buffers reused across tuples
+    pub orderbyvals: *mut pg_sys::Datum,
+    pub orderbynulls: *mut bool,
 }
 
 impl IvfScanState {
-    /// Create a new scan state
-    pub fn new() -> Self {
+    pub unsafe fn new() -> Self {
+        let orderbyvals =
+            pg_sys::palloc0(std::mem::size_of::<pg_sys::Datum>()) as *mut pg_sys::Datum;
+        let orderbynulls = pg_sys::palloc0(std::mem::size_of::<bool>()) as *mut bool;
         Self {
             query: Vec::new(),
+            has_query: false,
             probes: 10,
             results: Vec::new(),
             result_index: 0,
             results_computed: false,
+            orderbyvals,
+            orderbynulls,
         }
     }
 }
 
-/// Extract a query vector from a `vector` datum, normalizing for cosine.
-fn extract_query_vector(datum: pg_sys::Datum, distance_type: DistanceType) -> Vec<f32> {
+/// Extract and validate a query vector from a `vector` datum, normalizing for cosine.
+fn extract_query_vector(
+    datum: pg_sys::Datum,
+    expected_dim: usize,
+    distance_type: DistanceType,
+) -> Vec<f32> {
     unsafe {
         let detoasted = pg_sys::pg_detoast_datum_copy(datum.cast_mut_ptr());
         let pg_vec = detoasted.cast::<PgVectorInternal>();
-        let dim = (*pg_vec).dim;
-        let mut vec = (*pg_vec).to_slice().to_vec();
+        let vec = (*pg_vec).to_slice().to_vec();
         pg_sys::pfree(detoasted.cast());
+        validate_vector_slice(&vec, expected_dim, "ivf");
 
+        let mut vec = vec;
         if distance_type == DistanceType::Cosine {
             crate::access_method::distance::preprocess_cosine(&mut vec);
         }
@@ -94,10 +107,7 @@ fn extract_query_vector(datum: pg_sys::Datum, distance_type: DistanceType) -> Ve
 }
 
 /// Visit every estimated candidate of one IVF payload — the standalone AM's
-/// whole index, or an embedded AgentVec WARM/COLD segment at `meta`'s base:
-/// the zero-copy FastScan over the probed lists' published segments plus the
-/// unsealed active buffers, handing each (estimate, heap tid) to `push`.
-/// `push` owns the bound (the AM's top-k heap; AgentVec's merged scan heap).
+/// whole index, or an embedded AgentVec WARM/COLD segment at `meta`'s base.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn for_each_candidate(
     index: &PgRelation,
@@ -115,24 +125,16 @@ pub unsafe fn for_each_candidate(
     let quantizer =
         RabitqQuantizer::new(num_bits, rotation_seed, meta.get_num_dimensions() as usize);
     let mut reader = IvfEntryReader::new(index);
-    // For InnerProduct, the query is rotated once directly (no centroid
-    // subtraction), so the rotated query and FastScan LUT are shared across
-    // every probed list.
     let ip_rq = (distance_type == DistanceType::InnerProduct)
         .then(|| quantizer.rotate_query_residual(&[], query));
     let ip_fastscan = ip_rq
         .as_ref()
         .map(|rq| RabitqFastScan::new_with_sigma(rq, num_bits, quantizer.dim(), bound_sigma));
-    // Cosine on unit vectors satisfies `1 - cos(o, q) = 0.5 * ||o - q||^2`.
     let metric_scale: f32 = if distance_type == DistanceType::Cosine {
         0.5
     } else {
         1.0
     };
-    // Upper bound on the distance the sink still accepts: `INFINITY` until the
-    // sink rejects something (a candidate at `d` proves every `d' >= d` is
-    // rejected too, and the bound only tightens).  Batches whose best entry is
-    // at or above it are skipped without touching a single entry.
     let mut worst = f32::INFINITY;
     for &list_id in nearest {
         if let Some(list_meta) = list_directory.get_list(list_id as u16) {
@@ -141,8 +143,6 @@ pub unsafe fn for_each_candidate(
             }
             let header = IvfListHeader::load(index, list_meta.header);
             let segment_list = IvfSegmentList::load(index, header.segment_list);
-            // A list with no published segments can still have entries in
-            // its (unsealed) active buffer, so only skip when both empty.
             if segment_list.segments.is_empty() && header.active.is_none() {
                 continue;
             }
@@ -169,52 +169,59 @@ pub unsafe fn for_each_candidate(
                 }
                 reader.for_each_slice(segment.start_page, segment.num_blocks, |view| {
                     if num_bits == 1 {
-                        // 1-bit: SIMD FastScan sum + fused SIMD estimate over
-                        // 32-row transposed batches.
                         let mut sums = [0u32; 32];
                         let mut dists = [0f32; 32];
                         for batch in 0..view.num_batches() {
                             fastscan.sum_batch(view.code_batch(batch), &mut sums);
                             let base = batch * 32;
                             let count = (view.len() - base).min(32);
-                            let min = if distance_type == DistanceType::InnerProduct {
-                                unsafe {
-                                    fastscan.estimate_batch_ip_raw(
-                                        &sums[..count],
-                                        view.scales_ptr(base),
-                                        view.margin_factors_ptr(base),
-                                        neg_cq,
-                                        &mut dists[..count],
-                                        count,
-                                    )
-                                }
-                            } else {
-                                metric_scale
-                                    * unsafe {
-                                        fastscan.estimate_batch_raw(
+                            let (min, already_scaled) = if distance_type
+                                == DistanceType::InnerProduct
+                            {
+                                (
+                                    unsafe {
+                                        fastscan.estimate_batch_ip_raw(
                                             &sums[..count],
                                             view.scales_ptr(base),
-                                            view.sums_ptr(base),
                                             view.margin_factors_ptr(base),
+                                            neg_cq,
                                             &mut dists[..count],
                                             count,
                                         )
-                                    }
+                                    },
+                                    true,
+                                )
+                            } else {
+                                (
+                                    metric_scale
+                                        * unsafe {
+                                            fastscan.estimate_batch_raw(
+                                                &sums[..count],
+                                                view.scales_ptr(base),
+                                                view.sums_ptr(base),
+                                                view.margin_factors_ptr(base),
+                                                &mut dists[..count],
+                                                count,
+                                            )
+                                        },
+                                    false,
+                                )
                             };
                             if min >= worst {
                                 continue;
                             }
                             for r in 0..count {
-                                let d = dists[r] * metric_scale;
+                                let d = if already_scaled {
+                                    dists[r]
+                                } else {
+                                    dists[r] * metric_scale
+                                };
                                 if !push(d, view.tid(base + r)) {
                                     worst = worst.min(d);
                                 }
                             }
                         }
                     } else if num_bits == 2 {
-                        // 2-bit: SIMD FastScan over both bit-planes
-                        // (sign + ex), fused into one SIMD estimate per
-                        // 32-row transposed batch.
                         let mut sums0 = [0u32; 32];
                         let mut sums1 = [0u32; 32];
                         let mut dists = [0f32; 32];
@@ -227,15 +234,20 @@ pub unsafe fn for_each_candidate(
                             let mut mfs = [0f32; 32];
                             view.copy_scales(base, &mut scales[..count]);
                             view.copy_margin_factors(base, &mut mfs[..count]);
-                            let min = if distance_type == DistanceType::InnerProduct {
-                                fastscan.estimate_batch_ip_2bit(
-                                    &sums0[..count],
-                                    &sums1[..count],
-                                    &scales[..count],
-                                    &mfs[..count],
-                                    neg_cq,
-                                    &mut dists[..count],
-                                    count,
+                            let (min, already_scaled) = if distance_type
+                                == DistanceType::InnerProduct
+                            {
+                                (
+                                    fastscan.estimate_batch_ip_2bit(
+                                        &sums0[..count],
+                                        &sums1[..count],
+                                        &scales[..count],
+                                        &mfs[..count],
+                                        neg_cq,
+                                        &mut dists[..count],
+                                        count,
+                                    ),
+                                    true,
                                 )
                             } else {
                                 let mut sx2s = [0f32; 32];
@@ -249,24 +261,30 @@ pub unsafe fn for_each_candidate(
                                     &mut dists[..count],
                                     count,
                                 );
-                                metric_scale
-                                    * dists[..count]
-                                        .iter()
-                                        .copied()
-                                        .fold(f32::INFINITY, f32::min)
+                                (
+                                    metric_scale
+                                        * dists[..count]
+                                            .iter()
+                                            .copied()
+                                            .fold(f32::INFINITY, f32::min),
+                                    false,
+                                )
                             };
                             if min >= worst {
                                 continue;
                             }
                             for r in 0..count {
-                                let d = dists[r] * metric_scale;
+                                let d = if already_scaled {
+                                    dists[r]
+                                } else {
+                                    dists[r] * metric_scale
+                                };
                                 if !push(d, view.tid(base + r)) {
                                     worst = worst.min(d);
                                 }
                             }
                         }
                     } else {
-                        // 4/8-bit: SIMD ex-dot per entry (row-major).
                         for i in 0..view.len() {
                             let full_dot = fastscan.full_dot_multi(view.code(i));
                             let d = if distance_type == DistanceType::InnerProduct {
@@ -292,11 +310,6 @@ pub unsafe fn for_each_candidate(
                     }
                 });
             }
-            // Open (append) buffer: entries not yet sealed into a published
-            // segment are still visible — read them through the buffer
-            // manager (append-only pages, one row-major item per entry) with
-            // the scalar estimator.  This is the slow path; sealed segments
-            // use the SIMD FastScan path above.
             if let Some(active) = header.active.as_ref() {
                 let entries = crate::access_method::ivf::entry::read_active_entries(index, active);
                 for e in &entries {
@@ -341,13 +354,12 @@ pub unsafe extern "C-unwind" fn ambeginscan(
 ) -> pg_sys::IndexScanDesc {
     let scan = unsafe { pg_sys::RelationGetIndexScan(index, nkeys, norderbys) };
 
-    // Allocate scan state
     let scan_state = IvfScanState::new();
     let scan_state_ptr = pg_sys::palloc0(std::mem::size_of::<IvfScanState>()) as *mut IvfScanState;
-    unsafe {
-        *scan_state_ptr = scan_state;
-        (*scan).opaque = scan_state_ptr as *mut std::os::raw::c_void;
-    }
+    // AV-20: use std::ptr::write — `*scan_state_ptr = scan_state` drops the
+    // zeroed `Vec` bytes at `*scan_state_ptr`, which is UB.
+    std::ptr::write(scan_state_ptr, scan_state);
+    (*scan).opaque = scan_state_ptr as *mut std::os::raw::c_void;
 
     scan
 }
@@ -363,20 +375,25 @@ pub unsafe extern "C-unwind" fn amrescan(
 ) {
     let scan_state = unsafe { &mut *((*scan).opaque as *mut IvfScanState) };
 
-    // Reset results
     scan_state.results.clear();
     scan_state.result_index = 0;
     scan_state.results_computed = false;
+    scan_state.query.clear();
+    scan_state.has_query = false;
 
     let index_rel = unsafe { PgRelation::from_pg((*scan).indexRelation) };
     let meta = IvfMetaPage::fetch(&index_rel, IVF_STANDALONE_BASE);
     let distance_type = meta.get_distance_type();
+    let expected_dim = meta.get_num_dimensions() as usize;
 
-    // Extract query vector from orderbys (first orderby is the query vector).
+    // AV-20: check SK_ISNULL before touching sk_argument.
     if norderbys > 0 && !orderbys.is_null() {
         let orderby = unsafe { &*orderbys };
-        if !orderby.sk_argument.is_null() {
-            scan_state.query = extract_query_vector(orderby.sk_argument, distance_type);
+        let is_null = (orderby.sk_flags & (pg_sys::SK_ISNULL as i32)) != 0;
+        if !is_null && !orderby.sk_argument.is_null() {
+            scan_state.query =
+                extract_query_vector(orderby.sk_argument, expected_dim, distance_type);
+            scan_state.has_query = true;
         }
     }
 
@@ -391,15 +408,12 @@ pub unsafe extern "C-unwind" fn amgettuple(
 ) -> bool {
     let scan_state = unsafe { &mut *((*scan).opaque as *mut IvfScanState) };
 
-    // Compute results on first call
+    if !scan_state.has_query {
+        return false;
+    }
+
     if !scan_state.results_computed {
         let index_rel = unsafe { PgRelation::from_pg((*scan).indexRelation) };
-        // Read-burst protocol: hold the shared advisory lock across the header
-        // / segment-list reads and the smgrreadv bursts.  Reclamation takes the
-        // exclusive advisory lock, so it cannot free (and reuse) blocks while
-        // this scan is still reading them; the shared lock is self-compatible,
-        // so concurrent scans do not contend, and it never conflicts with the
-        // executor's relation locks on the index.
         let (k1, k2) = crate::access_method::ivf::meta_page::advisory_keys(&index_rel);
         let _read_guard = AdvisoryLockGuard::acquire_shared(k1, k2);
         let meta = IvfMetaPage::fetch(&index_rel, IVF_STANDALONE_BASE);
@@ -410,10 +424,6 @@ pub unsafe extern "C-unwind" fn amgettuple(
         };
         let list_directory = IvfListDirectory::load(&index_rel, IVF_STANDALONE_BASE);
 
-        // Step 1: find nearest centroids (which lists to probe).  Lists that
-        // hold no entries are ranked behind populated ones: probing nothing but
-        // empty lists returns zero tuples from a valid plan over a populated
-        // segment, which is silent and looks like a planner problem.
         let live = list_directory.live_lists(&index_rel, scan_state.probes);
         let nearest = find_probe_lists(
             &scan_state.query,
@@ -423,9 +433,6 @@ pub unsafe extern "C-unwind" fn amgettuple(
             &live,
         );
 
-        // Step 2: visit every estimated candidate of the probed lists; the AM
-        // keeps the top-K by estimate in a bounded heap (AgentVec's embedded
-        // scan passes its own merged bound instead).
         let top_k = (IVF_TOP_K.get() as usize).max(1);
         let mut heap: BinaryHeap<DistTid> = BinaryHeap::with_capacity(top_k.min(1024));
         for_each_candidate(
@@ -454,42 +461,33 @@ pub unsafe extern "C-unwind" fn amgettuple(
             },
         );
 
-        // Step 3: emit the top-K candidates in ascending estimate order.  The
-        // executor rechecks exact distances (xs_recheckorderby), so `top_k`
-        // must be >= the query's LIMIT (see ivf.top_k).
         let results = heap.into_sorted_vec();
         scan_state.results = results.into_iter().map(|c| (c.dist, c.tid)).collect();
         scan_state.results_computed = true;
     }
 
-    // Return next result if available
     if scan_state.result_index < scan_state.results.len() {
         let (distance, heap_tid) = scan_state.results[scan_state.result_index];
         scan_state.result_index += 1;
 
-        unsafe {
-            let mut tid_data = pg_sys::ItemPointerData::default();
-            heap_tid.to_item_pointer_data(&mut tid_data);
-            (*scan).xs_heaptid = tid_data;
-            (*scan).xs_recheck = false;
-            // The RaBitQ estimate is a lower bound on the exact distance, so the
-            // executor can recheck and reorder by the exact distance.
-            (*scan).xs_recheckorderby = true;
+        let mut tid_data = pg_sys::ItemPointerData::default();
+        heap_tid.to_item_pointer_data(&mut tid_data);
+        (*scan).xs_heaptid = tid_data;
+        (*scan).xs_recheck = false;
+        (*scan).xs_recheckorderby = true;
 
-            // Provide the approximate distance as a proper Datum (the executor
-            // still compares against it to order the recheck queue).
-            let orderbyvals =
-                pg_sys::palloc(std::mem::size_of::<pg_sys::Datum>()) as *mut pg_sys::Datum;
-            let orderbynulls = pg_sys::palloc(std::mem::size_of::<bool>()) as *mut bool;
-            // The ORDER BY operators return float8: publish the bound as an
-            // f64 datum (the f32-bits-in-a-Datum form the executor read here
-            // before was a denormal, not the distance).
-            let bound = distance as f64;
-            *orderbyvals = pg_sys::Datum::from(bound.to_bits() as usize);
-            *orderbynulls = false;
-            (*scan).xs_orderbyvals = orderbyvals;
-            (*scan).xs_orderbynulls = orderbynulls;
-        }
+        // Emit `-inf` as the reorder lower bound: `distance` from RaBitQ is a
+        // squared L2 / probabilistic 1.5-sigma estimate rather than a strict
+        // mathematical lower bound on the operator's exact value, so passing it
+        // directly with `xs_recheckorderby = true` causes PostgreSQL's
+        // `IndexNextWithReorder` to error ("index returned tuples in wrong
+        // order"). `-inf` lets PG buffer up to `ivf.top_k` candidates and emit
+        // them in guaranteed exact operator order.
+        let bound = f64::NEG_INFINITY;
+        *scan_state.orderbyvals = pg_sys::Datum::from(bound.to_bits() as usize);
+        *scan_state.orderbynulls = false;
+        (*scan).xs_orderbyvals = scan_state.orderbyvals;
+        (*scan).xs_orderbynulls = scan_state.orderbynulls;
         true
     } else {
         false
@@ -499,18 +497,16 @@ pub unsafe extern "C-unwind" fn amgettuple(
 /// End the IVF index scan.
 #[pg_guard]
 pub unsafe extern "C-unwind" fn amendscan(scan: pg_sys::IndexScanDesc) {
-    // Free scan state
     let scan_state = unsafe { (*scan).opaque as *mut IvfScanState };
     if !scan_state.is_null() {
-        unsafe {
-            // Run the Rust destructor first: pfree only releases the palloc'd
-            // struct, it does not drop the Vec<f32> query / results buffers,
-            // which would leak their Rust-heap allocations on every scan.
-            std::ptr::drop_in_place(scan_state);
-            pg_sys::pfree(scan_state as *mut std::os::raw::c_void);
+        if !(*scan_state).orderbyvals.is_null() {
+            pg_sys::pfree((*scan_state).orderbyvals.cast());
         }
-        unsafe {
-            (*scan).opaque = std::ptr::null_mut();
+        if !(*scan_state).orderbynulls.is_null() {
+            pg_sys::pfree((*scan_state).orderbynulls.cast());
         }
+        std::ptr::drop_in_place(scan_state);
+        pg_sys::pfree(scan_state as *mut std::os::raw::c_void);
+        (*scan).opaque = std::ptr::null_mut();
     }
 }

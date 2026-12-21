@@ -258,7 +258,7 @@ unsafe fn repair_graph_element(
     // element are dead (its neighbors were copied onto its tuple before this
     // call returned), and without the rewind a graph-wide repair would only
     // ever grow the arena.
-    scratch.elements.reset();
+    scratch.reset();
 
     // Find neighbors for element, skipping itself
     find_element_neighbors(
@@ -963,7 +963,12 @@ pub unsafe fn vacuum_region(
     // Passes 3 and 4: Confirm repaired and mark as deleted
     mark_deleted(&mut vac);
 
-    vac.stats
+    let stats = vac.stats;
+    if !vac.bas.is_null() {
+        pg_sys::FreeAccessStrategy(vac.bas);
+        vac.bas = std::ptr::null_mut();
+    }
+    stats
 }
 
 /// `hnswvacuumcleanup` (hnswvacuum.c).

@@ -10,7 +10,7 @@ use std::ops::Deref;
 
 use super::{
     buffer::{LockedBufferExclusive, LockedBufferShare},
-    ports::{PageGetItem, PageGetItemId},
+    ports::PageGetItemChecked,
     ReadableBuffer,
 };
 pub struct WritablePage<'a> {
@@ -161,7 +161,6 @@ impl<'a> WritablePage<'a> {
 
         unsafe {
             let state = pg_sys::GenericXLogStart(index.as_ptr());
-            //TODO do we need a GENERIC_XLOG_FULL_IMAGE option?
             let page = pg_sys::GenericXLogRegisterBuffer(state, *buffer, 0);
             let mut new = Self {
                 buffer,
@@ -172,6 +171,73 @@ impl<'a> WritablePage<'a> {
             new.reinit(page_type);
             new
         }
+    }
+
+    /// Allocate a single page, checking PostgreSQL's index Free Space Map
+    /// (`GetFreeIndexPage`) first and verifying the `HnswFreePages` recyclable
+    /// tag under `BUFFER_LOCK_EXCLUSIVE` before falling back to extending the
+    /// relation (AV-19).  Never use this for block 0 or for contiguous runs.
+    pub fn new_recyclable(index: &'a PgRelation, page_type: PageType) -> Self {
+        unsafe {
+            let nblocks = pg_sys::RelationGetNumberOfBlocksInFork(
+                index.as_ptr(),
+                pg_sys::ForkNumber::MAIN_FORKNUM,
+            );
+            for _ in 0..8 {
+                let blk = pg_sys::GetFreeIndexPage(index.as_ptr());
+                if blk == pg_sys::InvalidBlockNumber {
+                    break;
+                }
+                if blk == 0 || blk >= nblocks {
+                    continue;
+                }
+                let buffer = LockedBufferExclusive::read(index, blk);
+                let raw_page = pg_sys::BufferGetPage(*buffer);
+                if is_recyclable_free_page(raw_page) {
+                    let state = pg_sys::GenericXLogStart(index.as_ptr());
+                    let page = pg_sys::GenericXLogRegisterBuffer(
+                        state,
+                        *buffer,
+                        pg_sys::GENERIC_XLOG_FULL_IMAGE as i32,
+                    );
+                    let mut reused = Self {
+                        buffer,
+                        page,
+                        state,
+                        committed: false,
+                    };
+                    reused.reinit(page_type);
+                    return reused;
+                }
+                drop(buffer);
+            }
+        }
+        Self::new(index, page_type)
+    }
+
+    /// Reinitialize an arbitrary existing block (e.g. from an extent free-list
+    /// reservation whose previous `PageType` may have been an HNSW node page
+    /// rather than a TSV page) as a fresh `page_type` page under `GenericXLog`.
+    pub unsafe fn overwrite_existing(
+        index: &'a PgRelation,
+        block: BlockNumber,
+        page_type: PageType,
+    ) -> Self {
+        let buffer = LockedBufferExclusive::read(index, block);
+        let state = pg_sys::GenericXLogStart(index.as_ptr());
+        let page = pg_sys::GenericXLogRegisterBuffer(
+            state,
+            *buffer,
+            pg_sys::GENERIC_XLOG_FULL_IMAGE as i32,
+        );
+        let mut p = Self {
+            buffer,
+            page,
+            state,
+            committed: false,
+        };
+        p.reinit(page_type);
+        p
     }
 
     pub fn reinit(&mut self, page_type: PageType) {
@@ -294,20 +360,79 @@ impl Drop for WritablePage<'_> {
     }
 }
 
+/// Mark a reclaimed index block as recyclable and register it in PostgreSQL's
+/// index Free Space Map (`RecordFreeIndexPage`, AV-19).
+pub unsafe fn mark_block_free_for_fsm(index: &PgRelation, block: pg_sys::BlockNumber) {
+    if block == 0 || block == pg_sys::InvalidBlockNumber {
+        return;
+    }
+    let nblocks =
+        pg_sys::RelationGetNumberOfBlocksInFork(index.as_ptr(), pg_sys::ForkNumber::MAIN_FORKNUM);
+    if block >= nblocks {
+        return;
+    }
+    let buf = pg_sys::ReadBufferExtended(
+        index.as_ptr(),
+        pg_sys::ForkNumber::MAIN_FORKNUM,
+        block,
+        ReadBufferMode::RBM_NORMAL,
+        super::buffer::current_buffer_access_strategy(),
+    );
+    pg_sys::LockBuffer(buf, pg_sys::BUFFER_LOCK_EXCLUSIVE as i32);
+    let state = pg_sys::GenericXLogStart(index.as_ptr());
+    let page = pg_sys::GenericXLogRegisterBuffer(
+        state,
+        buf,
+        pg_sys::GENERIC_XLOG_FULL_IMAGE as i32,
+    );
+    pg_sys::PageInit(
+        page,
+        pg_sys::BLCKSZ as usize,
+        std::mem::size_of::<TsvPageOpaqueData>(),
+    );
+    *TsvPageOpaqueData::with_page(page) = TsvPageOpaqueData::new(PageType::HnswFreePages);
+    pg_sys::MarkBufferDirty(buf);
+    pg_sys::GenericXLogFinish(state);
+    pg_sys::UnlockReleaseBuffer(buf);
+    pg_sys::RecordFreeIndexPage(index.as_ptr(), block);
+}
+
+/// Whether a locked page obtained from `GetFreeIndexPage` is genuinely free
+/// and unclaimed (either an uninitialized zero page or tagged `HnswFreePages`).
+#[inline]
+pub unsafe fn is_recyclable_free_page(page: pg_sys::Page) -> bool {
+    let header = page.cast::<pg_sys::PageHeaderData>();
+    if (*header).pd_upper == 0 {
+        return true;
+    }
+    if (*header).pd_special as usize
+        != pg_sys::BLCKSZ as usize - std::mem::size_of::<TsvPageOpaqueData>()
+    {
+        return false;
+    }
+    let opaque = TsvPageOpaqueData::with_page(page);
+    (*opaque).page_id == TSV_PAGE_ID && (*opaque).page_type == PageType::HnswFreePages as u8
+}
+
 /// Flush a contiguous block range of the relation's main fork to the kernel
 /// (only dirty pages are written).  Unlike `FlushRelationBuffers`, this never
 /// touches buffers the caller holds content locks on, so it is safe inside a
 /// header/meta update closure (where `FlushRelationBuffers` would try to flush
 /// the locked page and self-deadlock on its content lock).
 pub unsafe fn flush_block_range(index: &PgRelation, start: pg_sys::BlockNumber, count: u32) {
+    let nblocks =
+        pg_sys::RelationGetNumberOfBlocksInFork(index.as_ptr(), pg_sys::ForkNumber::MAIN_FORKNUM);
     for i in 0..count {
         let block = start + i as pg_sys::BlockNumber;
+        if block >= nblocks {
+            break;
+        }
         let buf = pg_sys::ReadBufferExtended(
             index.as_ptr(),
             pg_sys::ForkNumber::MAIN_FORKNUM,
             block,
             ReadBufferMode::RBM_NORMAL,
-            std::ptr::null_mut(),
+            super::buffer::current_buffer_access_strategy(),
         );
         pg_sys::FlushOneBuffer(buf);
         pg_sys::ReleaseBuffer(buf);
@@ -432,7 +557,7 @@ impl<'a> ReadablePage<'a> {
     ) -> ReadableBuffer<'a> {
         // The item's start and length both come off the page, so bound them
         // before handing the payload to a parser (`PageGetItem` alone does not).
-        let (ptr, len) = super::ports::PageGetItemChecked(self.page, offset);
+        let (ptr, len) = PageGetItemChecked(self.page, offset);
         ReadableBuffer {
             _page: self,
             ptr,

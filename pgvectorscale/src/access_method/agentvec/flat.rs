@@ -163,7 +163,7 @@ unsafe fn write_link(index: &PgRelation, block: BlockNumber, next: BlockNumber) 
 /// Initialize a fresh page as a chain page carrying one entry, returning its
 /// block number.
 unsafe fn write_new_page(index: &PgRelation, entry: &[u8]) -> BlockNumber {
-    let mut page = WritablePage::new(index, PageType::AgentVecFlatPage);
+    let mut page = WritablePage::new_recyclable(index, PageType::AgentVecFlatPage);
     let block = page.get_block_number();
     page.add_item(&InvalidBlockNumber.to_le_bytes());
     page.add_item(entry);
@@ -226,32 +226,61 @@ pub unsafe fn for_each_entry<F>(index: &PgRelation, chain_start: BlockNumber, mu
 where
     F: FnMut(BlockNumber, OffsetNumber, &[u8]),
 {
+    crate::util::buffer::with_buffer_access_strategy(
+        pg_sys::BufferAccessStrategyType::BAS_BULKREAD,
+        || {
+            let rel_blocks = pg_sys::RelationGetNumberOfBlocksInFork(
+                index.as_ptr(),
+                ForkNumber::MAIN_FORKNUM,
+            ) as u64;
+            let mut block = chain_start;
+            let mut visited: u64 = 0;
+            while block != InvalidBlockNumber {
+                visited += 1;
+                assert!(
+                    visited <= rel_blocks + 1,
+                    "agentvec: flat chain at block {} is corrupt (link cycle?)",
+                    chain_start
+                );
+                let page = ReadablePage::read(index, block);
+                let next = read_link(&page);
+                let max_offset = PageGetMaxOffsetNumber(*page);
+                for offset in FIRST_ENTRY_OFFSET..=max_offset as OffsetNumber {
+                    let item_id = PageGetItemId(*page, offset);
+                    if (*item_id).lp_len() == 0 {
+                        continue; // unused line pointer
+                    }
+                    let item = PageGetItem(*page, item_id) as *const u8;
+                    let len = (*item_id).lp_len() as usize;
+                    let bytes = std::slice::from_raw_parts(item, len);
+                    f(block, offset, bytes);
+                }
+                block = next;
+            }
+        },
+    );
+}
+
+/// Collect all physical blocks of a FLAT chain starting at `chain_start` (`AV-19`).
+pub unsafe fn collect_chain_blocks(index: &PgRelation, chain_start: BlockNumber) -> Vec<BlockNumber> {
     let rel_blocks =
         pg_sys::RelationGetNumberOfBlocksInFork(index.as_ptr(), ForkNumber::MAIN_FORKNUM) as u64;
+    let mut blocks: Vec<BlockNumber> = Vec::new();
     let mut block = chain_start;
     let mut visited: u64 = 0;
-    while block != InvalidBlockNumber {
+    while block != InvalidBlockNumber && (block as u64) < rel_blocks {
         visited += 1;
-        assert!(
-            visited <= rel_blocks + 1,
-            "agentvec: flat chain at block {} is corrupt (link cycle?)",
-            chain_start
-        );
-        let page = ReadablePage::read(index, block);
-        let next = read_link(&page);
-        let max_offset = PageGetMaxOffsetNumber(*page);
-        for offset in FIRST_ENTRY_OFFSET..=max_offset as OffsetNumber {
-            let item_id = PageGetItemId(*page, offset);
-            if (*item_id).lp_len() == 0 {
-                continue; // unused line pointer
-            }
-            let item = PageGetItem(*page, item_id) as *const u8;
-            let len = (*item_id).lp_len() as usize;
-            let bytes = std::slice::from_raw_parts(item, len);
-            f(block, offset, bytes);
+        if visited > rel_blocks + 1 {
+            break;
         }
-        block = next;
+        blocks.push(block);
+        let page = ReadablePage::read(index, block);
+        if page.get_type() != PageType::AgentVecFlatPage {
+            break;
+        }
+        block = read_link(&page);
     }
+    blocks
 }
 
 /// Tombstone one entry in place.

@@ -347,10 +347,20 @@ impl AgentVecDirectory {
     /// pages are contiguous, which is what makes the block count meaningful
     /// for a later reclamation pass.
     pub unsafe fn store(&self, index: &PgRelation) -> (ItemPointer, u32) {
-        let _ext_lock = crate::util::buffer::LockRelationForExtension::new(index);
+        let bytes = self.serialize_to_vec();
         let mut stats = crate::access_method::stats::WriteStats::default();
-        let mut tape = ChainTapeWriter::new(index, PageType::AgentVecDirectory, &mut stats);
-        tape.write_counted(&self.serialize_to_vec())
+        if bytes.len() + 32 <= page::tsv_fresh_page_capacity() {
+            let page = WritablePage::new_recyclable(index, PageType::AgentVecDirectory);
+            let blk = page.get_block_number();
+            page.commit();
+            let mut tape = ChainTapeWriter::reinit(index, PageType::AgentVecDirectory, &mut stats, blk);
+            let (ptr, _blocks) = tape.write_counted(&bytes);
+            (ptr, 1)
+        } else {
+            let _ext_lock = crate::util::buffer::LockRelationForExtension::new(index);
+            let mut tape = ChainTapeWriter::new(index, PageType::AgentVecDirectory, &mut stats);
+            tape.write_counted(&bytes)
+        }
     }
 
     /// Read a published directory item.
@@ -471,9 +481,10 @@ impl AgentVecSegmentHeader {
         }
     }
 
-    /// Write a fresh header page (build path) and return its pointer.
+    /// Write a fresh header page (reusing an FSM recyclable block when
+    /// available) and return its pointer.
     pub unsafe fn store_new(&self, index: &PgRelation) -> ItemPointer {
-        let mut page = WritablePage::new(index, PageType::AgentVecSegmentHeader);
+        let mut page = WritablePage::new_recyclable(index, PageType::AgentVecSegmentHeader);
         let block = page.get_block_number();
         let off = page.add_item(&self.serialize_to_vec());
         page.commit();

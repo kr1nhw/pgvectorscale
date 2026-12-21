@@ -193,6 +193,42 @@ impl<'a, S: StatsNodeRead> Iterator for ChainItemIterator<'a, S> {
     }
 }
 
+/// Enumerate every unique physical block occupied by the chained item starting
+/// at `ip` (`AV-19` block reclamation).
+pub unsafe fn collect_chain_blocks(
+    index: &PgRelation,
+    page_type: PageType,
+    mut ip: ItemPointer,
+) -> Vec<BlockNumber> {
+    let mut blocks: Vec<BlockNumber> = Vec::new();
+    let max_blocks = pgrx::pg_sys::RelationGetNumberOfBlocksInFork(
+        index.as_ptr(),
+        pgrx::pg_sys::ForkNumber::MAIN_FORKNUM,
+    );
+    let mut steps: u32 = 0;
+    while ip.is_valid() && ip.block_number < max_blocks && steps <= max_blocks {
+        steps += 1;
+        if blocks.last().copied() != Some(ip.block_number) {
+            blocks.push(ip.block_number);
+        }
+        let page = ReadablePage::read(index, ip.block_number);
+        if page.get_type() != page_type {
+            break;
+        }
+        let item = page.get_item_unchecked(ip.offset);
+        let slice = item.get_data_slice();
+        if slice.len() <= CHAIN_ITEM_HEADER_SIZE {
+            break;
+        }
+        let Ok(header) = rkyv::check_archived_root::<ChainItemHeader>(&slice[..CHAIN_ITEM_HEADER_SIZE])
+        else {
+            break;
+        };
+        ip = ItemPointer::new(header.next.block_number, header.next.offset);
+    }
+    blocks
+}
+
 #[cfg(any(test, feature = "pg_test"))]
 #[pgrx::pg_schema]
 mod tests {

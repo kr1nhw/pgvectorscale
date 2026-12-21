@@ -1,30 +1,34 @@
-//! AgentVec vacuum.
+//! AgentVec vacuum & physical block reclamation (`AV-19`).
 //!
-//! `ambulkdelete` walks every published chain, asks the vacuum callback
-//! whether each entry's heap row is dead, and tombstones the dead ones in
-//! place.  Three properties matter:
-//!
-//! * **The callback is never called while holding one of our locks.**  A
-//!   chain's live entries are collected first (under the pages' share locks,
-//!   which are released before the callback runs), so this AM never holds an
-//!   index lock across a heap buffer access — the INSERT path takes heap then
-//!   index, and inverting that order would be a deadlock risk.
-//! * **Tombstoning and the segment's dead count are updated together**, under
-//!   the segment header's content lock.  A scan only looks at the per-entry
-//!   state byte, but the header's `dead_entries` is what the directory and
-//!   `agentvec_index_info()` report, so the two must not drift apart.
-//! * **Tombstoning is a single byte flip** under the page's exclusive content
-//!   lock, WAL-logged, so a concurrent scan sees an entry as live or dead but
-//!   never as a torn record.  Reclaiming the space those bytes occupy is a
-//!   compaction concern (plan phase 10); this AM retires segments rather than
-//!   truncating pages, so `pages_deleted` stays 0.
+//! 1. `ambulkdelete` tombstones dead rows in `Flat` and `Hnsw` HOT segments and
+//!    updates exact `dead_entries` counts on immutable `IvfRaBitQ` segment
+//!    headers (enabling dead-ratio WARM compaction, `AV-24`).
+//! 2. `amvacuumcleanup` acquires the exclusive per-index advisory lock
+//!    (`advisory_keys(index)` — waiting for any in-flight `begin_scan` bursts
+//!    to finish), harvests every physical block of `SegmentState::Retired`
+//!    segments + queued `pending_free_ranges` (superseded directory chains and
+//!    rebuilt router regions), prunes `Retired` entries from the published
+//!    directory, stores contiguous multi-block extents in `AgentVecMetaPage`'s
+//!    extent free list, and donates 1-block pages to PostgreSQL's index Free
+//!    Space Map (`RecordFreeIndexPage` + `IndexFreeSpaceMapVacuum`).
+
+use std::collections::HashSet;
 
 use pgrx::pg_sys::{BlockNumber, OffsetNumber};
 use pgrx::*;
 
-use crate::access_method::agentvec::directory::{AgentVecSegmentHeader, SegmentAlgorithm};
+use crate::access_method::agentvec::directory::{
+    AgentVecSegmentHeader, AgentVecSegmentMeta, SegmentAlgorithm, SegmentOwnership, SegmentState,
+};
 use crate::access_method::agentvec::flat;
-use crate::access_method::agentvec::meta_page::AgentVecMetaPage;
+use crate::access_method::agentvec::meta_page::{advisory_keys, AgentVecMetaPage};
+use crate::access_method::agentvec::router;
+use crate::access_method::ivf::list_directory::IvfListDirectory;
+use crate::access_method::ivf::meta_page::IvfMetaPage;
+use crate::access_method::ivf::segment::{IvfFreeRange, IvfListHeader, IvfSegmentList};
+use crate::util::buffer::{with_buffer_access_strategy, AdvisoryLockGuard};
+use crate::util::chain;
+use crate::util::page::{self, PageType};
 use crate::util::ItemPointer;
 
 /// Delete dead entries from the index.
@@ -48,9 +52,6 @@ pub unsafe extern "C-unwind" fn ambulkdelete(
     let mut total_live: u64 = 0;
     let mut total_dead: u64 = 0;
 
-    // Reused across chains so a scan of many chains performs one allocation
-    // instead of one per chain.  Both stay bounded by the chain size
-    // (hot_segment_max_rows), not by the index size.
     let mut entries: Vec<(BlockNumber, OffsetNumber, ItemPointer)> = Vec::new();
     let mut to_tombstone: Vec<(BlockNumber, OffsetNumber)> = Vec::new();
 
@@ -67,8 +68,6 @@ pub unsafe extern "C-unwind" fn ambulkdelete(
                         entries.push((block, offset, flat::decode_tid(bytes)));
                     });
 
-                    // No AgentVec lock is held here: the callback below may touch
-                    // heap buffers.
                     to_tombstone.clear();
                     for &(block, offset, tid) in entries.iter() {
                         let is_dead = match callback {
@@ -90,10 +89,6 @@ pub unsafe extern "C-unwind" fn ambulkdelete(
                         continue;
                     }
                     let num_dead = to_tombstone.len() as u64;
-                    // Publish the tombstones and the segment's dead count in one
-                    // atomic header rewrite.  Taking the header lock and then
-                    // the page locks keeps this path's order (header -> page) the
-                    // same as the insert path's.
                     AgentVecSegmentHeader::update(
                         &index_rel,
                         segment.header.block_number,
@@ -108,9 +103,6 @@ pub unsafe extern "C-unwind" fn ambulkdelete(
                 }
             }
             SegmentAlgorithm::Hnsw => {
-                // The embedded hnswsq region runs its own vacuum (mark ->
-                // repair -> entry-point fix -> free fully-dead pages); the
-                // region's lock anchors and graph walk are region-local.
                 let base = segment.code_root.block_number;
                 let res = crate::access_method::hnswsq::vacuum::vacuum_region(
                     index_rel.as_ptr(),
@@ -135,24 +127,17 @@ pub unsafe extern "C-unwind" fn ambulkdelete(
                 pg_sys::pfree(res as *mut std::os::raw::c_void);
             }
             SegmentAlgorithm::IvfRaBitQ => {
-                // Immutable payload: no per-entry tombstones in the SoA wire
-                // format, so VACUUM streams the stored TIDs through `callback`
-                // and updates `header.dead_entries` to the exact current dead
-                // count (making dead-row churn visible to `agentvec_index_info()`
-                // and future segment compaction, AV-09).
+                if segment.ownership() != SegmentOwnership::Owned {
+                    continue;
+                }
                 let base = segment.code_root.block_number;
-                let ivf_meta =
-                    crate::access_method::ivf::meta_page::IvfMetaPage::fetch(&index_rel, base);
+                let ivf_meta = IvfMetaPage::fetch(&index_rel, base);
                 let Some(list_dir_ptr) = ivf_meta.get_list_directory_pointer() else {
                     let header = AgentVecSegmentHeader::load(&index_rel, segment.header);
                     total_live += header.live_entries();
                     continue;
                 };
-                let list_directory =
-                    crate::access_method::ivf::list_directory::IvfListDirectory::load_at(
-                        &index_rel,
-                        list_dir_ptr,
-                    );
+                let list_directory = IvfListDirectory::load_at(&index_rel, list_dir_ptr);
                 let mut entry_reader =
                     crate::access_method::ivf::entry::IvfEntryReader::new(&index_rel);
                 let mut tids: Vec<ItemPointer> = Vec::new();
@@ -166,17 +151,11 @@ pub unsafe extern "C-unwind" fn ambulkdelete(
                     if !list_meta.header.is_valid() {
                         continue;
                     }
-                    let list_header = crate::access_method::ivf::segment::IvfListHeader::load(
-                        &index_rel,
-                        list_meta.header,
-                    );
+                    let list_header = IvfListHeader::load(&index_rel, list_meta.header);
                     if !list_header.segment_list.is_valid() {
                         continue;
                     }
-                    let seg_list = crate::access_method::ivf::segment::IvfSegmentList::load(
-                        &index_rel,
-                        list_header.segment_list,
-                    );
+                    let seg_list = IvfSegmentList::load(&index_rel, list_header.segment_list);
                     for ivf_seg in &seg_list.segments {
                         if ivf_seg.num_blocks == 0 {
                             continue;
@@ -191,7 +170,6 @@ pub unsafe extern "C-unwind" fn ambulkdelete(
                                 }
                             },
                         );
-                        // Invoke callback with no AgentVec lock held.
                         for &tid in &tids {
                             let is_dead = match callback {
                                 Some(cb) => {
@@ -222,18 +200,234 @@ pub unsafe extern "C-unwind" fn ambulkdelete(
         }
     }
 
-    (*results).tuples_removed = total_dead as f64;
+    (*results).tuples_removed += total_dead as f64;
     (*results).num_index_tuples = total_live as f64;
 
     results
 }
 
-/// Cleanup after vacuum: nothing to reclaim yet, so just report the stats
-/// accumulated by `ambulkdelete`.
+/// Enumerate every physical block range owned by one `SegmentState::Retired`
+/// segment (`AV-19`).
+unsafe fn collect_retired_segment_ranges(
+    index: &PgRelation,
+    segment: &AgentVecSegmentMeta,
+) -> Vec<IvfFreeRange> {
+    let mut ranges: Vec<IvfFreeRange> = Vec::new();
+    if segment.header.is_valid() && segment.header.block_number != 0 {
+        ranges.push(IvfFreeRange {
+            start_block: segment.header.block_number,
+            num_blocks: 1,
+        });
+    }
+    if segment.ownership() != SegmentOwnership::Owned {
+        return ranges;
+    }
+
+    match segment.algorithm() {
+        SegmentAlgorithm::Flat => {
+            if segment.header.is_valid() {
+                let header = AgentVecSegmentHeader::load(index, segment.header);
+                for chain_start in header.chain_starts() {
+                    for blk in flat::collect_chain_blocks(index, chain_start) {
+                        ranges.push(IvfFreeRange {
+                            start_block: blk,
+                            num_blocks: 1,
+                        });
+                    }
+                }
+            }
+        }
+        SegmentAlgorithm::Hnsw => {
+            let base = segment.code_root.block_number;
+            for blk in router::collect_hnsw_region_blocks(index, base) {
+                ranges.push(IvfFreeRange {
+                    start_block: blk,
+                    num_blocks: 1,
+                });
+            }
+        }
+        SegmentAlgorithm::IvfRaBitQ => {
+            let base = segment.code_root.block_number;
+            if base == 0 || base == pg_sys::InvalidBlockNumber {
+                return ranges;
+            }
+            ranges.push(IvfFreeRange {
+                start_block: base,
+                num_blocks: 1,
+            });
+            let ivf_meta = IvfMetaPage::fetch(index, base);
+            if let Some(cptr) = ivf_meta.get_centroids_pointer() {
+                for blk in chain::collect_chain_blocks(index, PageType::IvfCentroids, cptr) {
+                    ranges.push(IvfFreeRange {
+                        start_block: blk,
+                        num_blocks: 1,
+                    });
+                }
+            }
+            if let Some(qptr) = ivf_meta.get_quantizer_metadata_pointer() {
+                for blk in chain::collect_chain_blocks(index, PageType::IvfQuantizerMetadata, qptr)
+                {
+                    ranges.push(IvfFreeRange {
+                        start_block: blk,
+                        num_blocks: 1,
+                    });
+                }
+            }
+            if let Some(fptr) = ivf_meta.get_free_list_pointer() {
+                for blk in chain::collect_chain_blocks(index, PageType::IvfFreeList, fptr) {
+                    ranges.push(IvfFreeRange {
+                        start_block: blk,
+                        num_blocks: 1,
+                    });
+                }
+            }
+            if let Some(ld_ptr) = ivf_meta.get_list_directory_pointer() {
+                let list_dir = IvfListDirectory::load_at(index, ld_ptr);
+                for blk in chain::collect_chain_blocks(index, PageType::IvfListDirectory, ld_ptr) {
+                    ranges.push(IvfFreeRange {
+                        start_block: blk,
+                        num_blocks: 1,
+                    });
+                }
+                for list_id in 0..list_dir.num_lists() {
+                    let Some(list_meta) = list_dir.get_list(list_id as u16) else {
+                        continue;
+                    };
+                    if !list_meta.header.is_valid() {
+                        continue;
+                    }
+                    ranges.push(IvfFreeRange {
+                        start_block: list_meta.header.block_number,
+                        num_blocks: 1,
+                    });
+                    let lh = IvfListHeader::load(index, list_meta.header);
+                    if lh.segment_list.is_valid() {
+                        let seg_list = IvfSegmentList::load(index, lh.segment_list);
+                        for blk in chain::collect_chain_blocks(
+                            index,
+                            PageType::IvfSegmentList,
+                            lh.segment_list,
+                        ) {
+                            ranges.push(IvfFreeRange {
+                                start_block: blk,
+                                num_blocks: 1,
+                            });
+                        }
+                        for ivf_seg in &seg_list.segments {
+                            if ivf_seg.num_blocks > 0 && ivf_seg.start_page != 0 {
+                                ranges.push(IvfFreeRange {
+                                    start_block: ivf_seg.start_page,
+                                    num_blocks: ivf_seg.num_blocks,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ranges
+}
+
+/// Harvest all `SegmentState::Retired` segments and unlinked metadata/router
+/// ranges under the exclusive per-index advisory lock (`AV-19`).
+pub unsafe fn reclaim_retired_segments(index_rel: &PgRelation) -> u32 {
+    // Give the router a chance to rebuild first so any stale router pages are
+    // harvested in the very same VACUUM pass (`AV-22`).
+    let _ = router::maybe_rebuild_router(index_rel);
+
+    let (k1, k2) = advisory_keys(index_rel);
+    let _reclaim_guard = AdvisoryLockGuard::acquire_exclusive(k1, k2);
+
+    with_buffer_access_strategy(pg_sys::BufferAccessStrategyType::BAS_VACUUM, || {
+        let meta = AgentVecMetaPage::fetch(index_rel);
+        let directory = meta.load_directory(index_rel);
+
+        let mut retired_ids: HashSet<u64> = HashSet::new();
+        let mut harvested_ranges: Vec<IvfFreeRange> = Vec::new();
+
+        for seg in &directory.segments {
+            if seg.state() == SegmentState::Retired {
+                retired_ids.insert(seg.segment_id);
+                harvested_ranges.extend(collect_retired_segment_ranges(index_rel, seg));
+            }
+        }
+
+        let (fsm_blocks, reclaimed_blocks) = AgentVecMetaPage::update(index_rel, |m| {
+            let mut pending = m.take_pending_free_ranges();
+            if retired_ids.is_empty() && pending.is_empty() && harvested_ranges.is_empty() {
+                return (Vec::new(), 0u32);
+            }
+            if !retired_ids.is_empty() {
+                let mut dir = m.load_directory(index_rel);
+                dir.segments
+                    .retain(|s| !retired_ids.contains(&s.segment_id));
+                let (ptr, blocks) = dir.store(index_rel);
+                // `set_directory` records the superseded directory chain into
+                // `m.pending_free_ranges`; because we hold the exclusive
+                // per-index advisory lock, zero scans are reading it and we can
+                // drain it immediately.
+                m.set_directory(ptr, blocks);
+                pending.extend(m.take_pending_free_ranges());
+            }
+            harvested_ranges.extend(pending);
+            let coalesced =
+                crate::access_method::agentvec::meta_page::coalesce_ranges(harvested_ranges);
+            let total_blocks: u32 = coalesced.iter().map(|r| r.num_blocks).sum();
+            let fsm = m.store_free_extents_locked(index_rel, coalesced);
+            (fsm, total_blocks)
+        });
+
+        if !fsm_blocks.is_empty() {
+            for blk in fsm_blocks {
+                page::mark_block_free_for_fsm(index_rel, blk);
+            }
+            pg_sys::IndexFreeSpaceMapVacuum(index_rel.as_ptr());
+        }
+
+        reclaimed_blocks
+    })
+}
+
+/// Cleanup after vacuum: harvest retired segments & unlinked directory/router
+/// ranges, recycle blocks into the extent free list + PostgreSQL FSM, and
+/// return up-to-date relation page/tuple counts (`AV-19`).
 #[pg_guard]
 pub unsafe extern "C-unwind" fn amvacuumcleanup(
-    _info: *mut pg_sys::IndexVacuumInfo,
+    info: *mut pg_sys::IndexVacuumInfo,
     stats: *mut pg_sys::IndexBulkDeleteResult,
 ) -> *mut pg_sys::IndexBulkDeleteResult {
-    stats
+    if info.is_null() {
+        return stats;
+    }
+    if (*info).analyze_only {
+        return stats;
+    }
+
+    let index_rel = PgRelation::from_pg((*info).index);
+    let had_bulkdelete = !stats.is_null();
+    let results = if had_bulkdelete {
+        stats
+    } else {
+        PgBox::<pg_sys::IndexBulkDeleteResult>::alloc0().into_pg()
+    };
+
+    let reclaimed = reclaim_retired_segments(&index_rel);
+    (*results).pages_deleted = (*results).pages_deleted.saturating_add(reclaimed);
+    (*results).num_pages = pg_sys::RelationGetNumberOfBlocksInFork(
+        index_rel.as_ptr(),
+        pg_sys::ForkNumber::MAIN_FORKNUM,
+    );
+
+    if !had_bulkdelete {
+        let meta = AgentVecMetaPage::fetch(&index_rel);
+        let directory = meta.load_directory(&index_rel);
+        let live: u64 = directory
+            .searchable()
+            .map(|seg| AgentVecSegmentHeader::load(&index_rel, seg.header).live_entries())
+            .sum();
+        (*results).num_index_tuples = live as f64;
+    }
+
+    results
 }

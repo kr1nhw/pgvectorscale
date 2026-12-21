@@ -205,28 +205,35 @@ impl IvfMetaPage {
     }
 
     /// Write the meta page to the index.  `first_time` writes a fresh page at
-    /// `base` (the relation must end exactly there); otherwise the existing
-    /// page at `base` is rewritten in place.
+    /// `base` (either extending at EOF or reinitializing a reclaimed block);
+    /// otherwise the existing page at `base` is rewritten in place.
     pub unsafe fn store(&self, index: &PgRelation, base: pg_sys::BlockNumber, first_time: bool) {
         assert_eq!(self.magic_number, IVF_MAGIC_NUMBER);
         assert_eq!(self.version, IVF_VERSION);
 
         let bytes = self.serialize_to_vec();
         if first_time {
-            assert_eq!(
-                pg_sys::RelationGetNumberOfBlocksInFork(
-                    index.as_ptr(),
-                    pg_sys::ForkNumber::MAIN_FORKNUM
-                ),
-                base,
-                "ivf: meta base does not match the relation end"
+            let nblocks = pg_sys::RelationGetNumberOfBlocksInFork(
+                index.as_ptr(),
+                pg_sys::ForkNumber::MAIN_FORKNUM,
             );
-            let mut page = WritablePage::new(index, PageType::IvfMeta);
-            let block = page.get_block_number();
-            let off = page.add_item(&bytes);
-            page.commit();
-            assert_eq!(block, base, "meta page must land at its base block");
-            assert_eq!(off, META_OFFSET);
+            if base < nblocks {
+                let mut page = WritablePage::overwrite_existing(index, base, PageType::IvfMeta);
+                let off = page.add_item(&bytes);
+                page.commit();
+                assert_eq!(off, META_OFFSET);
+            } else {
+                assert_eq!(
+                    nblocks, base,
+                    "ivf: meta base does not match the relation end"
+                );
+                let mut page = WritablePage::new(index, PageType::IvfMeta);
+                let block = page.get_block_number();
+                let off = page.add_item(&bytes);
+                page.commit();
+                assert_eq!(block, base, "meta page must land at its base block");
+                assert_eq!(off, META_OFFSET);
+            }
         } else {
             let mut page = WritablePage::modify(index, base);
             page.reinit(PageType::IvfMeta);
