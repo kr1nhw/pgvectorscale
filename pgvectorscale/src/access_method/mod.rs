@@ -26,6 +26,7 @@ mod storage;
 mod storage_common;
 mod upgrade_test;
 mod vacuum;
+mod vector_type;
 
 /// Access method support function numbers
 pub const DISKANN_DISTANCE_TYPE_PROC: u16 = 1;
@@ -177,6 +178,7 @@ DECLARE
   have_l2_ops int;
   have_ip_ops int;
   have_label_ops int;
+  vector_schema text;
 BEGIN
     -- Has cosine operator class been installed previously?
     SELECT count(*)
@@ -210,11 +212,22 @@ BEGIN
     AND c.opcmethod = (SELECT oid FROM pg_catalog.pg_am am WHERE am.amname = 'diskann')
     AND c.opcnamespace = (SELECT oid FROM pg_catalog.pg_namespace where nspname='@extschema@');
 
+    SELECT n.nspname
+    INTO STRICT vector_schema
+    FROM pg_catalog.pg_extension e
+    JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace
+    WHERE e.extname = 'vector';
+
     IF have_cos_ops = 0 THEN
-        CREATE OPERATOR CLASS vector_cosine_ops DEFAULT
-        FOR TYPE vector USING diskann AS
-	        OPERATOR 1 <=> (vector, vector) FOR ORDER BY float_ops,
-            FUNCTION 1 distance_type_cosine();
+        EXECUTE pg_catalog.format(
+            $opclass$
+            CREATE OPERATOR CLASS @extschema@.vector_cosine_ops DEFAULT
+            FOR TYPE %1$I.vector USING diskann AS
+                OPERATOR 1 %1$I.<=> (%1$I.vector, %1$I.vector) FOR ORDER BY pg_catalog.float_ops,
+                FUNCTION 1 @extschema@.distance_type_cosine()
+            $opclass$,
+            vector_schema
+        );
     ELSIF have_l2_ops = 0 THEN
         -- Upgrade from 0.4.0 to 0.5.0.  Update cosine opclass to include
         -- the distance_type_cosine function.
@@ -225,47 +238,101 @@ BEGIN
     END IF;
 
     IF have_l2_ops = 0 THEN
-        CREATE OPERATOR CLASS vector_l2_ops
-        FOR TYPE vector USING diskann AS
-            OPERATOR 1 <-> (vector, vector) FOR ORDER BY float_ops,
-            FUNCTION 1 distance_type_l2();
+        EXECUTE pg_catalog.format(
+            $opclass$
+            CREATE OPERATOR CLASS @extschema@.vector_l2_ops
+            FOR TYPE %1$I.vector USING diskann AS
+                OPERATOR 1 %1$I.<-> (%1$I.vector, %1$I.vector) FOR ORDER BY pg_catalog.float_ops,
+                FUNCTION 1 @extschema@.distance_type_l2()
+            $opclass$,
+            vector_schema
+        );
     END IF;
 
     IF have_ip_ops = 0 THEN
-        CREATE OPERATOR CLASS vector_ip_ops
-        FOR TYPE vector USING diskann AS
-            OPERATOR 1 <#> (vector, vector) FOR ORDER BY float_ops,
-            FUNCTION 1 distance_type_inner_product();
+        EXECUTE pg_catalog.format(
+            $opclass$
+            CREATE OPERATOR CLASS @extschema@.vector_ip_ops
+            FOR TYPE %1$I.vector USING diskann AS
+                OPERATOR 1 %1$I.<#> (%1$I.vector, %1$I.vector) FOR ORDER BY pg_catalog.float_ops,
+                FUNCTION 1 @extschema@.distance_type_inner_product()
+            $opclass$,
+            vector_schema
+        );
     END IF;
     
-    -- First, check if the && operator exists for smallint[]
+    -- First, check if the && operator exists for smallint[] in this extension schema
     IF NOT EXISTS (
-        SELECT 1 FROM pg_catalog.pg_operator 
-        WHERE oprname = '&&' 
-        AND oprleft = 'smallint[]'::regtype 
+        SELECT 1 FROM pg_catalog.pg_operator
+        WHERE oprname = '&&'
+        AND oprnamespace = '@extschema@'::regnamespace
+        AND oprleft = 'smallint[]'::regtype
         AND oprright = 'smallint[]'::regtype
     ) THEN
         -- Create the && operator for smallint[]
-        CREATE OPERATOR && (
+        CREATE OPERATOR @extschema@.&& (
             LEFTARG = smallint[],
             RIGHTARG = smallint[],
-            PROCEDURE = smallint_array_overlap,
+            PROCEDURE = @extschema@.smallint_array_overlap,
             COMMUTATOR = &&,
-            RESTRICT = contsel,
-            JOIN = contjoinsel
+            RESTRICT = pg_catalog.contsel,
+            JOIN = pg_catalog.contjoinsel
         );
         
         -- Register the operator with the system catalogs for proper selectivity estimation
         -- This is done by adding entries to pg_amop for the array_ops operator class
-        EXECUTE format(
-            'ALTER OPERATOR FAMILY array_ops USING btree ADD OPERATOR 3 && (smallint[], smallint[]) FOR SEARCH'
-        );
+        ALTER OPERATOR FAMILY pg_catalog.array_ops USING btree
+            ADD OPERATOR 3 @extschema@.&& (smallint[], smallint[]) FOR SEARCH;
     END IF;
 
     IF have_label_ops = 0 THEN
-        CREATE OPERATOR CLASS vector_smallint_label_ops
+        CREATE OPERATOR CLASS @extschema@.vector_smallint_label_ops
         DEFAULT FOR TYPE smallint[] USING diskann AS
-            OPERATOR 1 &&;
+            OPERATOR 1 @extschema@.&&;
+    END IF;
+END;
+$$;
+
+-- Verify the vector opclasses are bound to pgvector's type and operators.  On a
+-- fresh install this is trivially true; on an upgrade it rejects opclasses that
+-- were captured by a shadow type before the new extension version activates.
+DO $$
+DECLARE
+    expected_vector_type oid;
+    vector_namespace oid;
+BEGIN
+    SELECT t.oid, e.extnamespace
+    INTO STRICT expected_vector_type, vector_namespace
+    FROM pg_catalog.pg_extension e
+    JOIN pg_catalog.pg_type t
+      ON t.typnamespace = e.extnamespace
+     AND t.typname = 'vector'
+    WHERE e.extname = 'vector';
+
+    IF EXISTS (
+        SELECT 1
+        FROM pg_catalog.pg_opclass c
+        JOIN pg_catalog.pg_am am ON am.oid = c.opcmethod
+        WHERE am.amname = 'diskann'
+          AND c.opcnamespace = '@extschema@'::regnamespace
+          AND c.opcname IN (
+              'vector_cosine_ops',
+              'vector_l2_ops',
+              'vector_ip_ops'
+          )
+          AND (
+              c.opcintype IS DISTINCT FROM expected_vector_type
+              OR EXISTS (
+                  SELECT 1
+                  FROM pg_catalog.pg_amop amop
+                  JOIN pg_catalog.pg_operator opr ON opr.oid = amop.amopopr
+                  WHERE amop.amopfamily = c.opcfamily
+                    AND opr.oprnamespace IS DISTINCT FROM vector_namespace
+              )
+          )
+    ) THEN
+        RAISE EXCEPTION
+            'diskann: a vector operator class is not bound to pgvector''s vector type and operators; drop the affected operator class and recreate the extension objects';
     END IF;
 END;
 $$;
@@ -280,9 +347,32 @@ $$;
     ]
 );
 
+// PostgreSQL does not call amvalidate during CREATE INDEX or CREATE OPERATOR CLASS.
+// It is invoked only by an explicit amvalidate(oid) call, which our tests use.
 #[pg_guard]
-pub extern "C-unwind" fn amvalidate(_opclassoid: pg_sys::Oid) -> bool {
-    true
+pub extern "C-unwind" fn amvalidate(opclassoid: pg_sys::Oid) -> bool {
+    unsafe {
+        let tup =
+            pg_sys::SearchSysCache1(pg_sys::SysCacheIdentifier::CLAOID as i32, opclassoid.into());
+        if tup.is_null() {
+            return false;
+        }
+        let form = pg_sys::GETSTRUCT(tup) as pg_sys::Form_pg_opclass;
+        let opcname = core::ffi::CStr::from_ptr((*form).opcname.data.as_ptr())
+            .to_bytes()
+            .to_owned();
+        let opcintype = (*form).opcintype;
+        pg_sys::ReleaseSysCache(tup);
+
+        if !matches!(
+            opcname.as_slice(),
+            b"vector_cosine_ops" | b"vector_l2_ops" | b"vector_ip_ops"
+        ) {
+            return true;
+        }
+
+        vector_type::pgvector_vector_base_oid(opcintype) == Some(opcintype)
+    }
 }
 
 /// Does this opclass provide the distance-type support function as proc 1?
@@ -389,6 +479,22 @@ mod tests {
         assert!(!get("version").1.is_empty());
         assert!(!get("target").1.is_empty());
         assert!(get("neon_feature").1 == "true" || get("neon_feature").1 == "false");
+        Ok(())
+    }
+
+    #[pg_test]
+    fn test_vector_opclasses_validate() -> spi::Result<()> {
+        for opclass in ["vector_cosine_ops", "vector_l2_ops", "vector_ip_ops"] {
+            let oid = Spi::get_one::<pg_sys::Oid>(&format!(
+                "SELECT c.oid
+                 FROM pg_catalog.pg_opclass c
+                 JOIN pg_catalog.pg_am am ON am.oid = c.opcmethod
+                 WHERE am.amname = 'diskann'
+                   AND c.opcname = '{opclass}'"
+            ))?
+            .expect("operator class was not installed");
+            assert!(amvalidate(oid), "{opclass} failed validation");
+        }
         Ok(())
     }
 

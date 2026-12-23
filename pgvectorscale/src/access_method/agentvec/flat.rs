@@ -106,7 +106,11 @@ pub fn encode_entry(tid: ItemPointer, vector: &[f32], state: u8) -> Vec<u8> {
 
 /// Decode the heap TID of an entry.
 pub fn decode_tid(bytes: &[u8]) -> ItemPointer {
-    debug_assert!(bytes.len() >= VECTOR_OFFSET);
+    assert!(
+        bytes.len() >= VECTOR_OFFSET,
+        "agentvec: entry is too short to hold a heap TID ({} bytes)",
+        bytes.len()
+    );
     let block = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
     let offset = u16::from_le_bytes(bytes[4..6].try_into().unwrap());
     ItemPointer::new(block, offset)
@@ -124,8 +128,18 @@ pub fn decode_state(bytes: &[u8]) -> u8 {
 /// `&[f32]`: page items are not guaranteed 4-byte aligned, so a cast would be
 /// undefined behaviour.
 pub fn decode_vector_into(bytes: &[u8], out: &mut Vec<f32>) -> usize {
+    assert!(
+        bytes.len() >= VECTOR_OFFSET,
+        "agentvec: entry is too short to hold a vector header ({} bytes)",
+        bytes.len()
+    );
     let vector_bytes = &bytes[VECTOR_OFFSET..];
-    debug_assert_eq!(vector_bytes.len() % 4, 0);
+    assert_eq!(
+        vector_bytes.len() % 4,
+        0,
+        "agentvec: vector bytes length must be a multiple of 4 ({} bytes)",
+        vector_bytes.len()
+    );
     out.clear();
     out.reserve(vector_bytes.len() / 4);
     for c in vector_bytes.chunks_exact(4) {

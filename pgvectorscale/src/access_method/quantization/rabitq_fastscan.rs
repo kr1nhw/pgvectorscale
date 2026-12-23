@@ -71,6 +71,7 @@ where
 
 /// Transpose row-major 1-bit codes (`n_rows × code_len` bytes) into the
 /// batched/transposed layout, zero-padding the final partial batch.
+#[allow(dead_code)] // batch helper exercised by tests only
 pub fn transpose_1bit(codes: &[u8], n_rows: usize, code_len: usize) -> Vec<u8> {
     let n_batches = n_rows.div_ceil(BATCH_SIZE);
     let mut out = Vec::with_capacity(n_batches * BATCH_SIZE * code_len);
@@ -118,6 +119,7 @@ pub fn untranspose_1bit(transposed: &[u8], n_rows: usize, code_len: usize) -> Ve
 
 /// Fused L2 estimate for a batch of rows, from the precomputed FastScan sums.
 #[inline]
+#[allow(dead_code)]
 pub fn estimate_batch(
     sums: &[u32],
     scales: &[f32],
@@ -156,6 +158,7 @@ pub fn estimate_batch(
 }
 
 #[inline]
+#[allow(dead_code)]
 fn estimate_batch_scalar(
     sums: &[u32],
     scales: &[f32],
@@ -410,6 +413,7 @@ unsafe fn estimate_batch_neon(
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma")]
+#[allow(dead_code)]
 unsafe fn estimate_batch_avx2(
     sums: &[u32],
     scales: &[f32],

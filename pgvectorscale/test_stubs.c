@@ -81,3 +81,30 @@ __attribute__((weak)) unsigned int SPI_gettypeid(void *tupdesc, int colnum)
     test_stub_called("SPI_gettypeid");
     return 0;
 }
+
+/* --- temporary files (BufFile, PG17 signatures; BufFile* opaque) --- */
+__attribute__((weak)) void *BufFileCreateTemp(int interXact)
+{
+    (void) interXact;
+    test_stub_called("BufFileCreateTemp");
+    return NULL;
+}
+__attribute__((weak)) void BufFileClose(void *file) { (void) file; test_stub_called("BufFileClose"); }
+__attribute__((weak)) int BufFileSeek(void *file, int fileno, long offset, int whence)
+{
+    (void) file; (void) fileno; (void) offset; (void) whence;
+    test_stub_called("BufFileSeek");
+    return -1;
+}
+__attribute__((weak)) size_t BufFileRead(void *file, void *ptr, size_t count)
+{
+    (void) file; (void) ptr; (void) count;
+    test_stub_called("BufFileRead");
+    return 0;
+}
+__attribute__((weak)) size_t BufFileWrite(void *file, const void *ptr, size_t count)
+{
+    (void) file; (void) ptr; (void) count;
+    test_stub_called("BufFileWrite");
+    return 0;
+}

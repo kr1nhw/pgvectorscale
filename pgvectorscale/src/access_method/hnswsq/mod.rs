@@ -12,7 +12,6 @@ pub mod options;
 pub mod ptr;
 pub mod quantize;
 pub mod scan;
-#[cfg(test)]
 #[cfg(any(test, feature = "pg_test"))]
 mod tests;
 pub mod types;
@@ -21,9 +20,6 @@ pub mod vacuum;
 
 use pgrx::*;
 
-use crate::access_method::distance::{
-    distance_type_cosine, distance_type_inner_product, distance_type_l2,
-};
 use crate::access_method::validate_distance_type_support;
 
 /// hnswsq access method support function numbers:
@@ -179,7 +175,7 @@ fn hnswsq_diag(index: PgRelation) -> String {
     let mut live = 0u64;
     let mut deleted = 0u64;
     let mut invalid_refs = 0u64;
-    let mut head = pg_sys::InvalidBlockNumber;
+    let head: pg_sys::BlockNumber;
     let mut entry = None;
     unsafe {
         let buf = pg_sys::ReadBuffer(index_rel, metapage_block(HNSW_STANDALONE_BASE));
@@ -311,7 +307,7 @@ fn hnswsq_dump(index: PgRelation) -> String {
     let index_rel = index.as_ptr();
     let mut out = String::new();
     unsafe {
-        let mut head = pg_sys::InvalidBlockNumber;
+        let head: pg_sys::BlockNumber;
         {
             let buf = pg_sys::ReadBuffer(index_rel, metapage_block(HNSW_STANDALONE_BASE));
             pg_sys::LockBuffer(buf, pg_sys::BUFFER_LOCK_SHARE as i32);

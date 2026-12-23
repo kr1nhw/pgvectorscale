@@ -21,6 +21,10 @@ impl PgVectorInternal {
         let raw_slice = unsafe { self.x.as_slice(dim as _) };
         raw_slice
     }
+
+    pub(crate) unsafe fn reserved(&self) -> i16 {
+        self.unused.assume_init()
+    }
 }
 
 /// Validate an indexed `vector(N)` column's `atttypmod` against `[1, max_dim]`.
@@ -180,6 +184,9 @@ impl PgVector {
         //TODO: we are using a copy here to avoid lifetime issues and because in some cases we have to
         //modify the datum in preprocess_cosine. We should find a way to avoid the copy if the vector is
         //normalized and preprocess_cosine is a noop;
+        //
+        // Callers must have verified the index attribute is pgvector's vector type before reaching
+        // here. Detoast still assumes a well-formed varlena; layout is checked immediately after.
         let detoasted = pg_sys::pg_detoast_datum_copy(datum.cast_mut_ptr());
         let is_copy = !std::ptr::eq(
             detoasted.cast::<PgVectorInternal>(),
@@ -190,6 +197,12 @@ impl PgVector {
         assert!(is_copy, "Datum should be a copy");
         let casted = detoasted.cast::<PgVectorInternal>();
 
+        // Validate the on-disk/layout dimension before any slice is constructed.
+        let dim = super::vector_type::checked_vector_dim(casted)
+            .unwrap_or_else(|message| error!("{}", message));
+        super::vector_type::ensure_datum_dimension(dim, meta_page.get_num_dimensions())
+            .unwrap_or_else(|message| error!("{}", message));
+
         if is_index_distance
             && meta_page.get_num_dimensions() != meta_page.get_num_dimensions_to_index()
         {
@@ -197,8 +210,8 @@ impl PgVector {
             (*casted).dim = meta_page.get_num_dimensions_to_index() as _;
         }
 
-        let dim = (*casted).dim;
-        let raw_slice = unsafe { (*casted).x.as_mut_slice(dim as _) };
+        let dim = (*casted).dim as usize;
+        let raw_slice = unsafe { (*casted).x.as_mut_slice(dim) };
 
         if meta_page.get_distance_type() == DistanceType::Cosine {
             preprocess_cosine(raw_slice);

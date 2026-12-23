@@ -22,6 +22,7 @@ pub mod rabitq_fastscan;
 /// Stored as a `u8` on disk; do not renumber existing values.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u8)]
+#[allow(dead_code)] // legacy quantization framework, retained pending removal
 pub enum QuantizerType {
     /// Sign-Bit Quantization: 1 bit per dimension (optionally mean-centered).
     #[default]
@@ -30,6 +31,7 @@ pub enum QuantizerType {
     Rabitq = 1,
 }
 
+#[allow(dead_code)]
 impl QuantizerType {
     pub fn from_u8(value: u8) -> Self {
         match value {
@@ -46,6 +48,7 @@ impl QuantizerType {
 /// layers.  Distance computation is dispatched here so index algorithms only
 /// ever deal with this enum, never with a specific quantizer's layout.
 #[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)]
 pub enum QuantizedVector {
     /// SBQ code words (`u64` bit-pack per `BITS_STORE_TYPE_SIZE` bits).
     Sbq(Vec<u64>),
@@ -53,6 +56,7 @@ pub enum QuantizedVector {
     Rabitq(crate::access_method::quantization::rabitq::RabitqVector),
 }
 
+#[allow(dead_code)]
 impl QuantizedVector {
     pub fn quantizer_type(&self) -> QuantizerType {
         match self {
@@ -88,6 +92,7 @@ impl QuantizedVector {
 /// Metadata that a quantizer may need to persist across sessions (e.g. the
 /// SBQ means page pointer, or the RaBitQ rotation seed).
 #[derive(Clone, Debug, Default)]
+#[allow(dead_code)]
 pub struct QuantizerMetadata {
     pub quantizer_type: QuantizerType,
 }
@@ -97,6 +102,7 @@ pub struct QuantizerMetadata {
 /// Implementations are responsible for their own training (if any) and for
 /// producing [`QuantizedVector`]s that are comparable via
 /// [`QuantizedVector::distance`].
+#[allow(dead_code)]
 pub trait Quantizer: Send + Sync {
     fn quantize(&self, full_vector: &[f32]) -> QuantizedVector;
     fn quantized_size(&self, full_vector_size: usize) -> usize;

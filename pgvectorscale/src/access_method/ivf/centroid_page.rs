@@ -69,26 +69,24 @@ impl IvfCentroidPage {
 
     /// Load the centroid page from the given pointer.
     pub fn load(index: &PgRelation, pointer: ItemPointer) -> IvfCentroidPage {
-        unsafe {
-            let mut stats = crate::access_method::stats::WriteStats::default();
-            let mut tape = ChainItemReader::new(index, PageType::IvfCentroids, &mut stats);
+        let mut stats = crate::access_method::stats::WriteStats::default();
+        let mut tape = ChainItemReader::new(index, PageType::IvfCentroids, &mut stats);
 
-            let mut buf: Vec<u8> = Vec::new();
-            for item in tape.read(pointer) {
-                buf.extend_from_slice(item.get_data_slice());
-            }
-            let mut page = rkyv::from_bytes::<IvfCentroidPage>(&buf).unwrap_or_else(|e| {
-                crate::util::corrupt_data(format!(
-                    "IVF: centroid-page parse failed ({} bytes): {:?}",
-                    buf.len(),
-                    e
-                ))
-            });
-            page.centroids.shrink_to_fit();
-            for c in &mut page.centroids {
-                c.shrink_to_fit();
-            }
-            page
+        let mut buf: Vec<u8> = Vec::new();
+        for item in tape.read(pointer) {
+            buf.extend_from_slice(item.get_data_slice());
         }
+        let mut page = rkyv::from_bytes::<IvfCentroidPage>(&buf).unwrap_or_else(|e| {
+            crate::util::corrupt_data(format!(
+                "IVF: centroid-page parse failed ({} bytes): {:?}",
+                buf.len(),
+                e
+            ))
+        });
+        page.centroids.shrink_to_fit();
+        for c in &mut page.centroids {
+            c.shrink_to_fit();
+        }
+        page
     }
 }

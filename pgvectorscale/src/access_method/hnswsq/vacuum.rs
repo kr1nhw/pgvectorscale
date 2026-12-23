@@ -359,7 +359,7 @@ unsafe fn repair_graph_entry_point(vac: &mut VacuumState) {
         // Use fallback point if highest point is entry point
         if let Some(ep) = entry.as_deref() {
             if (*ep).blkno == (*highest).blkno && (*ep).offno == (*highest).offno {
-                let mut fallback: *mut Element = &mut *vac.fallback;
+                let fallback: *mut Element = &mut *vac.fallback;
                 if (*fallback).blkno == pg_sys::InvalidBlockNumber {
                     highest = std::ptr::null_mut();
                 } else {

@@ -14,6 +14,7 @@ use crate::util::chain::{ChainItemReader, ChainTapeWriter};
 use crate::util::page::PageType;
 use crate::util::*;
 
+#[allow(dead_code)] // standalone-layout constant; embedded segments use load_at
 const LIST_DIRECTORY_BLOCK_NUMBER: BlockNumber = 1;
 const LIST_DIRECTORY_OFFSET: pgrx::pg_sys::OffsetNumber = 1;
 
@@ -148,21 +149,19 @@ impl IvfListDirectory {
 
     /// Load a list directory from an arbitrary pointer (embedded segments).
     pub fn load_at(index: &PgRelation, pointer: crate::util::ItemPointer) -> IvfListDirectory {
-        unsafe {
-            let mut stats = crate::access_method::stats::WriteStats::default();
-            let mut tape = ChainItemReader::new(index, PageType::IvfListDirectory, &mut stats);
+        let mut stats = crate::access_method::stats::WriteStats::default();
+        let mut tape = ChainItemReader::new(index, PageType::IvfListDirectory, &mut stats);
 
-            let mut buf: Vec<u8> = Vec::new();
-            for item in tape.read(pointer) {
-                buf.extend_from_slice(item.get_data_slice());
-            }
-            rkyv::from_bytes::<IvfListDirectory>(&buf).unwrap_or_else(|e| {
-                crate::util::corrupt_data(format!(
-                    "IVF: list-directory parse failed ({} bytes): {:?}",
-                    buf.len(),
-                    e
-                ))
-            })
+        let mut buf: Vec<u8> = Vec::new();
+        for item in tape.read(pointer) {
+            buf.extend_from_slice(item.get_data_slice());
         }
+        rkyv::from_bytes::<IvfListDirectory>(&buf).unwrap_or_else(|e| {
+            crate::util::corrupt_data(format!(
+                "IVF: list-directory parse failed ({} bytes): {:?}",
+                buf.len(),
+                e
+            ))
+        })
     }
 }

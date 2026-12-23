@@ -311,6 +311,12 @@ impl MetaPage {
             opt.num_dimensions
         };
 
+        crate::access_method::vector_type::ensure_valid_dimensions(
+            num_dimensions,
+            num_dimensions_to_index,
+        )
+        .unwrap_or_else(|message| pgrx::error!("{}", message));
+
         let bq_num_bits_per_dimension =
             if opt.bq_num_bits_per_dimension == SBQ_NUM_BITS_PER_DIMENSION_DEFAULT_SENTINEL {
                 if (*opt).get_storage_type() == StorageType::SbqCompression
@@ -404,7 +410,7 @@ impl MetaPage {
         unsafe {
             let page = page::ReadablePage::read(index, META_BLOCK_NUMBER);
             let page_type = page.get_type();
-            match page_type {
+            let meta = match page_type {
                 PageType::MetaV1 => {
                     let old_meta = MetaPageV1::page_get_meta(*page, *(*(page.get_buffer())));
                     let new_meta: MetaPage = (&*old_meta).into();
@@ -418,7 +424,20 @@ impl MetaPage {
                 PageType::MetaV2 => MetaPageV2::from_page(page).into(),
                 PageType::Meta => Self::load(index),
                 _ => pgrx::error!("Meta page is not of type Meta"),
-            }
+            };
+            crate::access_method::vector_type::ensure_valid_dimensions(
+                meta.get_num_dimensions(),
+                meta.get_num_dimensions_to_index(),
+            )
+            .unwrap_or_else(|message| {
+                pgrx::error!(
+                    "{}; the index was likely built by an older pgvectorscale version \
+                     without dimension validation (e.g. on a column without a vector(N) \
+                     typmod) and cannot be used; drop and recreate the index",
+                    message
+                )
+            });
+            meta
         }
     }
 

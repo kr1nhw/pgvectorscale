@@ -19,10 +19,6 @@ pub mod vacuum;
 
 use pgrx::*;
 
-use crate::access_method::distance::{
-    distance_type_cosine, distance_type_inner_product, distance_type_l2,
-};
-
 /// IVF access method support function numbers.
 /// Matches pgvector's IVF support function layout:
 ///   1 = distance function
@@ -96,8 +92,8 @@ fn ivf_amhandler(_fcinfo: pg_sys::FunctionCallInfo) -> PgBox<pg_sys::IndexAmRout
     amroutine.into_pg_boxed()
 }
 
-/// Register the operator classes for the IVF access method (idempotent, so the
-/// same SQL works for install and upgrade).
+// Register the operator classes for the IVF access method (idempotent, so the
+// same SQL works for install and upgrade).
 extension_sql!(
     r#"
 DO $$

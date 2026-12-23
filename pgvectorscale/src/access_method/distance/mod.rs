@@ -196,11 +196,12 @@ pub fn distance_l2_sq8_pairwise_scalar(qhat: &[i16], code: &[u8], w: &[f32]) -> 
 }
 
 /// Fixed-range (training-free) `sq8` pairwise: `SUM (qhat - code)^2` over the
-/// unsigned byte codes, pure i32 integer accumulation.  Safe up to the
-/// 16000-dim limit: `16000 * 255^2 ≈ 1.04e9 < i32::MAX`.  The quantization
-/// step is one global constant (scale 1.0), so for byte-valued vectors this
-/// is the decoded-domain L2 of the quantized query — the stored side is
-/// exact.
+/// unsigned byte codes.  The scalar fallback accumulates in i64 (no wrap
+/// regardless of dimension); the SIMD kernels use i32 lanes, safe under the
+/// enforced 16000-dim limit: `16000 * 255^2 ≈ 1.04e9 < i32::MAX`.  The
+/// quantization step is one global constant (scale 1.0), so for byte-valued
+/// vectors this is the decoded-domain L2 of the quantized query — the stored
+/// side is exact.
 #[inline]
 pub fn distance_l2_sq8_fixed_pairwise(qhat: &[i16], code: &[u8]) -> f32 {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
@@ -214,9 +215,9 @@ pub fn distance_l2_sq8_fixed_pairwise(qhat: &[i16], code: &[u8]) -> f32 {
 #[inline]
 pub fn distance_l2_sq8_fixed_pairwise_scalar(qhat: &[i16], code: &[u8]) -> f32 {
     debug_assert_eq!(qhat.len(), code.len());
-    let mut acc = 0i32;
+    let mut acc = 0i64;
     for i in 0..qhat.len() {
-        let d = qhat[i] as i32 - code[i] as i32;
+        let d = qhat[i] as i64 - code[i] as i64;
         acc += d * d;
     }
     acc as f32
@@ -282,8 +283,10 @@ pub fn distance_l2_sq16_fixed_pairwise_scalar(qhat: &[i16], code: &[u8]) -> f32 
     debug_assert_eq!(qhat.len() * 2, code.len());
     let mut acc = 0i64;
     for i in 0..qhat.len() {
-        let c = i16::from_le_bytes([code[2 * i], code[2 * i + 1]]);
-        let d = qhat[i] as i64 - c as i64;
+        // Codes are UNSIGNED u16 (the codec encodes `clamp(x,0,255)*128`
+        // as u16); zero-extend like the decode kernels, never sign-extend.
+        let c = u16::from_le_bytes([code[2 * i], code[2 * i + 1]]) as i64;
+        let d = qhat[i] as i64 - c;
         acc += d * d;
     }
     acc as f32
@@ -617,3 +620,62 @@ macro_rules! inner_product_simd_body {
     }};
 }
 pub(crate) use inner_product_simd_body;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// SQ16 codes are UNSIGNED: the codec encodes `clamp(x, 0, 255) * 128`
+    /// as u16.  Codes above i16::MAX must be zero-extended (like the decode
+    /// kernels), never sign-extended.  9 dims exercise the AVX-512 8-lane
+    /// main loop, the AVX2 4-lane main loop, and both scalar tails.
+    #[test]
+    fn sq16_fixed_pairwise_codes_are_unsigned() {
+        let qhat: [i16; 9] = [0, 100, 16384, 32640, 32767, 1, 2, 3, 4];
+        let codes: [u16; 9] = [40000, 65535, 32768, 32640, 40000, 65535, 32768, 0, 60000];
+        let mut bytes = Vec::new();
+        for c in codes {
+            bytes.extend_from_slice(&c.to_le_bytes());
+        }
+        let want: i64 = qhat
+            .iter()
+            .zip(codes.iter())
+            .map(|(&q, &c)| {
+                let d = q as i64 - c as i64;
+                d * d
+            })
+            .sum();
+        assert_eq!(
+            distance_l2_sq16_fixed_pairwise_scalar(&qhat, &bytes),
+            want as f32
+        );
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        unsafe {
+            assert_eq!(
+                distance_x86::distance_l2_sq16_fixed_pairwise_x86_avx2(&qhat, &bytes),
+                want as f32
+            );
+            if std::arch::is_x86_feature_detected!("avx512f") {
+                assert_eq!(
+                    distance_x86::distance_l2_sq16_fixed_pairwise_x86_avx512(&qhat, &bytes),
+                    want as f32
+                );
+            }
+        }
+    }
+
+    /// The sq8 fixed scalar accumulator is i64: sums past i32::MAX must not
+    /// wrap (release-mode i32 overflow is silent).  40000 * 255^2 ≈ 2.6e9.
+    #[test]
+    fn sq8_fixed_pairwise_scalar_no_i32_wrap() {
+        let dim = 40000usize;
+        let qhat = vec![0i16; dim];
+        let code = vec![255u8; dim];
+        let want = dim as i64 * 255 * 255;
+        assert!(want > i32::MAX as i64);
+        assert_eq!(
+            distance_l2_sq8_fixed_pairwise_scalar(&qhat, &code),
+            want as f32
+        );
+    }
+}

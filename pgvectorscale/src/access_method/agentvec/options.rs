@@ -702,7 +702,6 @@ pub unsafe extern "C-unwind" fn amoptions(
 #[pgrx::pg_schema]
 mod tests {
     use super::*;
-    use pgrx::*;
 
     #[pg_test]
     unsafe fn test_agentvec_options_defaults() -> spi::Result<()> {

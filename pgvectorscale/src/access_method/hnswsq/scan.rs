@@ -81,7 +81,7 @@ unsafe fn get_scan_items(state: &mut ScanState, index: pg_sys::Relation) -> Vec<
     // AV-28a: switch into `state.tmp_ctx` during search so any transient PG
     // memory allocations live in the per-scan resettable context rather than
     // leaking into `ExecutorState` across nested-loop `amrescan` calls.
-    let mut tmp_ctx = unsafe { PgMemoryContexts::For(state.tmp_ctx.value()) };
+    let mut tmp_ctx = PgMemoryContexts::For(state.tmp_ctx.value());
     let (w, m) = tmp_ctx.switch_to(|_| {
         region_candidates(
             index,
@@ -206,7 +206,7 @@ unsafe fn resume_scan_items(
     }
 
     let q = Some(state.q.as_slice());
-    let mut tmp_ctx = unsafe { PgMemoryContexts::For(state.tmp_ctx.value()) };
+    let mut tmp_ctx = PgMemoryContexts::For(state.tmp_ctx.value());
     let discarded = state
         .discarded
         .as_mut()
@@ -540,6 +540,15 @@ pub unsafe extern "C-unwind" fn amgettuple(
 pub unsafe extern "C-unwind" fn amendscan(scan: pg_sys::IndexScanDesc) {
     let ptr = (*scan).opaque as *mut ScanState;
     if !ptr.is_null() {
+        // Free the palloc'd ORDER BY buffers from `ambeginscan` before dropping
+        // the state, so they don't accumulate in the surrounding memory context
+        // across repeated beginscan/endscan cycles (AV-20, same as ivf).
+        if !(*ptr).orderbyvals.is_null() {
+            pg_sys::pfree((*ptr).orderbyvals.cast());
+        }
+        if !(*ptr).orderbynulls.is_null() {
+            pg_sys::pfree((*ptr).orderbynulls.cast());
+        }
         #[cfg(any(test, feature = "pg_test"))]
         {
             let state = &*ptr;

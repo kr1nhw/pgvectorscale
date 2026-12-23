@@ -467,7 +467,7 @@ pub unsafe extern "C-unwind" fn amgettuple(
     }
 
     if scan_state.result_index < scan_state.results.len() {
-        let (distance, heap_tid) = scan_state.results[scan_state.result_index];
+        let (_distance, heap_tid) = scan_state.results[scan_state.result_index];
         scan_state.result_index += 1;
 
         let mut tid_data = pg_sys::ItemPointerData::default();

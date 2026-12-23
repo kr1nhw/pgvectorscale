@@ -46,9 +46,20 @@ use rkyv::{Archive, Deserialize, Serialize};
 
 use crate::access_method::distance::DistanceType;
 
-/// Dimension padding: RaBitQ rotates in a power-of-two space.
+/// Dimension padding: RaBitQ rotates in a power-of-two space, floored at 8.
+///
+/// The floor is load-bearing: a 1-bit code packs one sign bit per *padded*
+/// dimension into bytes (`code_len = padded_dim / 8`, minimum 1), and the
+/// set-bit walk in `code_dot_with_rotated` indexes the rotated query by bit
+/// position (up to `code_len * 8 - 1`). Padding below 8 produced a 1-byte
+/// code addressing 8 rotated entries against a shorter rotation buffer.
+/// Bulk build guards `dim < 8` (HNSW HOT instead of IVF), but the incremental
+/// HOT→IVF consolidation path has no such guard, so dims 1..=4 crashed
+/// `agentvec_consolidate` / `agentvec_run_maintenance` (debug assert; release
+/// out-of-bounds). Zero-padded entries mix in orthogonally via FWHT and
+/// contribute nothing to dots, so flooring at 8 is estimate-neutral.
 pub fn padded_dim(dim: usize) -> usize {
-    dim.max(1).next_power_of_two()
+    dim.max(8).next_power_of_two()
 }
 
 /// Bit-width error-margin scale factor (`AV-25`).
@@ -169,7 +180,7 @@ pub fn code_hamming(a: &[u8], b: &[u8]) -> usize {
 #[inline]
 pub fn dot_with_rotated_fields(
     num_bits: u8,
-    dim: u32,
+    _dim: u32,
     packed_code: &[u8],
     rot: &[f32],
     sum_rot: f32,
@@ -668,7 +679,6 @@ impl RabitqQuantizer {
                 let ex_bits = 1u32;
                 let max_code: u8 = 1;
                 let mask: u8 = 0x1;
-                let code_scale = 2.0f32;
                 let code_bias = -1.5f32;
                 let norm = sum_of_x2.sqrt().max(1e-9);
                 let abs_normalized: Vec<f32> = rotated.iter().map(|v| v.abs() / norm).collect();
@@ -925,8 +935,11 @@ pub struct RabitqFastScan<'a> {
     /// u8-quantized `d/4 × 16` table for 1-bit FastScan (flat `d/4·16` bytes).
     table_u8: Vec<u8>,
     /// Dequantization: `sum_f32 = sum_u32·range_scale + num_chunks·qmin`.
+    #[allow(dead_code)]
     qmin: f32,
+    #[allow(dead_code)]
     range_scale: f32,
+    #[allow(dead_code)]
     num_chunks: usize,
     sum_rot: f32,
     rq_sum_of_x2: f32,
@@ -941,6 +954,7 @@ pub struct RabitqFastScan<'a> {
 }
 
 impl<'a> RabitqFastScan<'a> {
+    #[allow(dead_code)] // convenience ctor; callers use new_with_sigma
     pub fn new(rq: &'a RabitqQuery, num_bits: u8, dim: usize) -> Self {
         Self::new_with_sigma(rq, num_bits, dim, 1.0)
     }
@@ -1032,6 +1046,7 @@ impl<'a> RabitqFastScan<'a> {
     /// Fused estimate for a batch of 1-bit rows (dequantize + full_dot + L2),
     /// SIMD over 4/8 rows.
     #[inline]
+    #[allow(dead_code)] // batch path exercised by tests only
     pub fn estimate_batch(
         &self,
         sums: &[u32],
@@ -1117,12 +1132,14 @@ impl<'a> RabitqFastScan<'a> {
 
     /// Dequantize a FastScan sum to the f32 `Σ_{set bits} rot`.
     #[inline]
+    #[allow(dead_code)]
     pub fn dequantize_sum(&self, q: u32) -> f32 {
         q as f32 * self.range_scale + self.num_chunks as f32 * self.qmin
     }
 
     /// Full binary dot for a dequantized 1-bit `sum_set`.
     #[inline]
+    #[allow(dead_code)]
     pub fn full_dot_1bit(&self, sum_set: f32) -> f32 {
         2.0 * sum_set - self.sum_rot
     }
@@ -1231,6 +1248,7 @@ fn lance_dist(qv: &RabitqVector, rq: &RabitqQuery, _quantizer: &RabitqQuantizer)
     full_dot * scale + add + rq.sum_of_x2
 }
 
+#[cfg(test)]
 mod tests {
     use super::*;
     use rand::Rng;
@@ -1347,6 +1365,48 @@ mod tests {
         let v = q.quantize(&vec![0.5f32; 128]);
         assert_eq!(v.quantized_size_bytes(), 16 + 8);
         assert_eq!(v.dim, 128);
+    }
+
+    #[test]
+    fn small_dim_pads_to_full_code_byte() {
+        // Regression: dims 1..=4 used to pad below 8, so the 1-bit code
+        // (1 byte addressing 8 rotated entries) walked past the shorter
+        // rotation buffer — agentvec_consolidate on a dim<=4 index crashed.
+        // The padding floor of 8 keeps code_len, FWHT and FastScan consistent
+        // across every bit width; self-distance must stay near zero.
+        for dim in 1..=8usize {
+            assert_eq!(padded_dim(dim), 8, "padded_dim({dim})");
+            for num_bits in [1u8, 2, 4, 8] {
+                let q = RabitqQuantizer::new(num_bits, 42, dim);
+                assert_eq!(q.dim(), 8);
+                let input: Vec<f32> = (0..dim).map(|i| (i as f32) * 0.3 - 0.5).collect();
+                let v = q.quantize(&input);
+                // 1-bit: 8 padded dims / 8 = 1 byte; 8-bit: 1 byte per dim.
+                let expect_len = if num_bits == 1 { 1 } else { 8 * num_bits as usize / 8 };
+                assert_eq!(v.packed_code.len(), expect_len, "dim={dim} bits={num_bits}");
+                let d = v.estimated_distance(&v, DistanceType::L2);
+                assert!(
+                    d < 0.1 * v.sum_of_x2.max(1.0),
+                    "dim={dim} bits={num_bits} self L2 {d} (sum_of_x2 {})",
+                    v.sum_of_x2
+                );
+                // The scalar set-bit walk (the former crash site) must run and
+                // agree with the field dot on the rotated self-query.
+                let rq = q.rotate_query(&input);
+                let walk = v.dot_with_rotated(&rq.rotated);
+                let fields = dot_with_rotated_fields(
+                    num_bits,
+                    q.dim() as u32,
+                    &v.packed_code,
+                    &rq.rotated,
+                    rq.sum_q,
+                );
+                assert!(
+                    (walk - fields).abs() <= 1e-3 * fields.abs().max(1.0),
+                    "dim={dim} bits={num_bits}: walk {walk} vs fields {fields}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1562,7 +1622,7 @@ mod tests {
             let rq = q.rotate_query(&b);
             let m = qa.dot_with_rotated(&rq.rotated);
             let cos = m / qa.l1_of_rotated;
-            let true_cos: f32 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum::<f32>()
+            let _true_cos: f32 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum::<f32>()
                 / (qa.sum_of_x2 * rq.sum_of_x2).sqrt();
             let est =
                 RabitqVector::distance_from_cos(cos, qa.sum_of_x2, rq.sum_of_x2, DistanceType::L2);

@@ -159,6 +159,7 @@ pub unsafe extern "C-unwind" fn aminsert(
         reserved_used: bool,
         unused_tail: Option<(pg_sys::BlockNumber, u32)>,
         reserved_page_used: bool,
+        #[allow(dead_code)] // reported by the closure but not consumed post-lock
         item_block_used: bool,
         unused_item_block: Option<pg_sys::BlockNumber>,
     }
@@ -168,7 +169,7 @@ pub unsafe extern "C-unwind" fn aminsert(
             let mut retired: Vec<IvfFreeRange> = Vec::new();
             let mut reserved_used = false;
             let mut unused_tail = None;
-            let mut reserved_page_used = false;
+            let reserved_page_used: bool;
             let mut item_block_used = false;
 
             // 1. If the active buffer reached the seal threshold, seal it into

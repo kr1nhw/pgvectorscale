@@ -13,8 +13,6 @@
 //! for both.  All the arithmetic lives in this one module: this is the single
 //! place where a port rots, so every accessor has a unit test below.
 
-use pgrx::pg_sys;
-
 /// A pointer that is either absolute (`base == NULL`) or an offset from
 /// `base` (a relptr).  Matches pgvector's `HnswPtrDeclare` unions: the two
 /// variants share storage, and the interpretation is chosen by the `base`

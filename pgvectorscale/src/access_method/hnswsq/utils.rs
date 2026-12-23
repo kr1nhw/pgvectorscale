@@ -460,7 +460,7 @@ pub unsafe fn for_each_element<F>(
         pg_sys::LockBuffer(buf, pg_sys::BUFFER_LOCK_SHARE as i32);
         let page = pg_sys::BufferGetPage(buf);
         let maxoff = PageGetMaxOffsetNumber(page);
-        let mut next = pg_sys::InvalidBlockNumber;
+        let next: pg_sys::BlockNumber;
         let mut stop = false;
         for off in 1..=maxoff as pg_sys::OffsetNumber {
             let item_id = PageGetItemId(page, off);
@@ -1940,7 +1940,7 @@ pub unsafe fn select_neighbors(
     let mut w: Vec<*mut Candidate> = c.to_vec();
     let mut wd: Vec<*mut Candidate> = Vec::new();
     let mut wdoff = 0usize;
-    let mut must_calculate = !*closer_set;
+    let must_calculate = !*closer_set;
     let mut added: Vec<*mut Candidate> = Vec::new();
     let mut removed_any = false;
 
@@ -2038,7 +2038,7 @@ pub unsafe fn update_connection(
     distance: f32,
     lm: usize,
     update_idx: Option<&mut i32>,
-    index: Option<pg_sys::Relation>,
+    _index: Option<pg_sys::Relation>,
     support: &Support,
     scratch: &mut Vec<f32>,
 ) {
@@ -2202,7 +2202,7 @@ pub unsafe fn find_element_neighbors(
         qstate.as_ref(),
         Some(&mut scratch.vectors),
     )];
-    let mut entry_level = (*entry_point).level as usize;
+    let entry_level = (*entry_point).level as usize;
 
     // 1st phase: greedy search to insert level
     for lc in ((level + 1)..=entry_level).rev() {

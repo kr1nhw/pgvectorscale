@@ -25,7 +25,7 @@ use crate::access_method::node::{ReadableNode, WriteableNode};
 use crate::util::buffer::LockedBufferExclusive;
 use crate::util::chain::{ChainItemReader, ChainTapeWriter};
 use crate::util::page::{self, PageType, ReadablePage};
-use crate::util::ports::{PageGetItem, PageGetItemId, PageGetItemSlice};
+use crate::util::ports::PageGetItemSlice;
 use crate::util::*;
 
 /// One immutable SoA segment of a list.
@@ -121,22 +121,20 @@ impl IvfSegmentList {
 
     /// Load a segment-list item from the given pointer.
     pub fn load(index: &PgRelation, pointer: ItemPointer) -> IvfSegmentList {
-        unsafe {
-            let mut stats = crate::access_method::stats::WriteStats::default();
-            let mut tape = ChainItemReader::new(index, PageType::IvfSegmentList, &mut stats);
+        let mut stats = crate::access_method::stats::WriteStats::default();
+        let mut tape = ChainItemReader::new(index, PageType::IvfSegmentList, &mut stats);
 
-            let mut buf: Vec<u8> = Vec::new();
-            for item in tape.read(pointer) {
-                buf.extend_from_slice(item.get_data_slice());
-            }
-            rkyv::from_bytes::<IvfSegmentList>(&buf).unwrap_or_else(|e| {
-                crate::util::corrupt_data(format!(
-                    "IVF: segment-list parse failed ({} bytes): {:?}",
-                    buf.len(),
-                    e
-                ))
-            })
+        let mut buf: Vec<u8> = Vec::new();
+        for item in tape.read(pointer) {
+            buf.extend_from_slice(item.get_data_slice());
         }
+        rkyv::from_bytes::<IvfSegmentList>(&buf).unwrap_or_else(|e| {
+            crate::util::corrupt_data(format!(
+                "IVF: segment-list parse failed ({} bytes): {:?}",
+                buf.len(),
+                e
+            ))
+        })
     }
 }
 
@@ -175,22 +173,20 @@ impl IvfFreeList {
     }
 
     pub fn load(index: &PgRelation, pointer: ItemPointer) -> IvfFreeList {
-        unsafe {
-            let mut stats = crate::access_method::stats::WriteStats::default();
-            let mut tape = ChainItemReader::new(index, PageType::IvfFreeList, &mut stats);
+        let mut stats = crate::access_method::stats::WriteStats::default();
+        let mut tape = ChainItemReader::new(index, PageType::IvfFreeList, &mut stats);
 
-            let mut buf: Vec<u8> = Vec::new();
-            for item in tape.read(pointer) {
-                buf.extend_from_slice(item.get_data_slice());
-            }
-            rkyv::from_bytes::<IvfFreeList>(&buf).unwrap_or_else(|e| {
-                crate::util::corrupt_data(format!(
-                    "IVF: free-list parse failed ({} bytes): {:?}",
-                    buf.len(),
-                    e
-                ))
-            })
+        let mut buf: Vec<u8> = Vec::new();
+        for item in tape.read(pointer) {
+            buf.extend_from_slice(item.get_data_slice());
         }
+        rkyv::from_bytes::<IvfFreeList>(&buf).unwrap_or_else(|e| {
+            crate::util::corrupt_data(format!(
+                "IVF: free-list parse failed ({} bytes): {:?}",
+                buf.len(),
+                e
+            ))
+        })
     }
 }
 

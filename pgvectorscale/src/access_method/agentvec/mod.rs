@@ -45,10 +45,6 @@ pub mod vacuum;
 use pgrx::iter::TableIterator;
 use pgrx::*;
 
-use crate::access_method::distance::{
-    distance_type_cosine, distance_type_inner_product, distance_type_l2,
-};
-
 /// Support function number 1 is the distance-type function, matching
 /// pgvector's opclass layout (and `diskann`'s `DISKANN_DISTANCE_TYPE_PROC`).
 pub const AGENTVEC_DISTANCE_TYPE_PROC: u16 = 1;
@@ -125,8 +121,8 @@ fn agentvec_amhandler(_fcinfo: pg_sys::FunctionCallInfo) -> PgBox<pg_sys::IndexA
     amroutine.into_pg_boxed()
 }
 
-/// Register the operator classes for the `agentvec` access method.  Idempotent
-/// so the same SQL works for install and upgrade.
+// Register the operator classes for the `agentvec` access method.  Idempotent
+// so the same SQL works for install and upgrade.
 extension_sql!(
     r#"
 DO $$

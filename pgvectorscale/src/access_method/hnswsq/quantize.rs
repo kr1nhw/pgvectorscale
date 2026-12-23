@@ -19,7 +19,6 @@
 //! Distances are always computed by decoding into an f32 scratch buffer and
 //! calling the existing SIMD kernels ([`crate::access_method::distance`]).
 
-use half::f16;
 use pgrx::*;
 use pgvectorscale_derive::{Readable, Writeable};
 use rkyv::{Archive, Deserialize, Serialize};
@@ -301,7 +300,14 @@ impl Codec {
         let mut scales = vec![0.0f32; dim];
         for d in 0..dim {
             let range = calib.maxs[d] - calib.mins[d];
-            if range > f32::EPSILON {
+            // Degenerate = max and min coincide within f32 resolution *at their
+            // own magnitude*. f32::EPSILON is the ULP at 1.0, so as an absolute
+            // threshold it would zero genuinely tiny ranges on small-magnitude
+            // data (and under-filter noise on large-magnitude data). Scale it by
+            // the larger endpoint rather than using a bare `range > 0.0`, which
+            // would amplify rounding noise into full-scale codes.
+            let tol = f32::EPSILON * calib.maxs[d].abs().max(calib.mins[d].abs());
+            if range > tol {
                 inv_scales[d] = 255.0 / range;
                 scales[d] = range / 255.0;
             }
@@ -511,12 +517,12 @@ impl Codec {
     }
 
     /// Fixed-range `sq8` pairwise: `SUM (qhat - code)^2` over the unsigned
-    /// byte codes, i32 accumulation (max per-lane sum ~1.04e9 at the
-    /// 16000-dim limit, no overflow).  The scale is 1.0, so for in-range
-    /// (byte-valued) vectors this equals the decoded-domain L2 of the
-    /// quantized query exactly on the stored side (no per-dimension weights,
-    /// no calibration); the query carries only the standard sub-step
-    /// truncation error.
+    /// byte codes: i32 SIMD lanes (max per-lane sum ~1.04e9 at the
+    /// 16000-dim limit, no overflow), i64 scalar fallback.  The scale is
+    /// 1.0, so for in-range (byte-valued) vectors this equals the
+    /// decoded-domain L2 of the quantized query exactly on the stored side
+    /// (no per-dimension weights, no calibration); the query carries only
+    /// the standard sub-step truncation error.
     #[inline]
     pub fn distance_l2_sq8_fixed_pairwise(&self, qhat: &[i16], bytes: &[u8]) -> f32 {
         debug_assert_eq!(qhat.len(), self.dim);
@@ -585,7 +591,6 @@ impl Codec {
                 DistanceType::L2 => kernels::distance_l2(query, v),
                 DistanceType::Cosine => kernels::distance_cosine(query, v),
                 DistanceType::InnerProduct => kernels::distance_inner_product(query, v),
-                _ => kernels::distance_l2(query, v),
             };
         }
 

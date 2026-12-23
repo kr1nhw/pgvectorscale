@@ -353,7 +353,6 @@ pub unsafe extern "C-unwind" fn amoptions(
 mod tests {
     use super::*;
     use crate::access_method::storage::StorageType;
-    use pgrx::*;
 
     /// `EXPLAIN (COSTS OFF)` as a single string.
     fn plan_for(query: &str) -> spi::Result<String> {

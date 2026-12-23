@@ -316,10 +316,7 @@ pub(super) unsafe fn consolidate_inner(index: &PgRelation) -> i64 {
         let num_bits = options.get_rabitq_bits();
         let rotation_seed: u64 = rng.gen();
 
-        let mut sample = reservoir.finish();
-        let mut centroids = kmeans_plus_plus_init_from(&mut sample, requested_lists, distance_type);
-        centroids = lloyds_algorithm_from(&mut sample, &mut centroids, 25, distance_type);
-        drop(sample);
+        let centroids = train_centroids(reservoir, requested_lists, distance_type);
         let lists = centroids.len();
         if lists == 0 {
             retire_segments_only(index, &[source_id]);
@@ -354,36 +351,18 @@ pub(super) unsafe fn consolidate_inner(index: &PgRelation) -> i64 {
             },
         );
 
-        let (per_list_segments, per_list_counts, written_ranges) = acc.finish(index);
-        let written_rows: u64 = per_list_counts.iter().sum();
-        if written_rows == 0 {
-            retire_segments_only(index, &[source_id]);
-            return 0;
-        }
-
-        let target_level = if written_rows >= options.get_cold_segment_target_rows() {
-            SegmentLevel::Cold
-        } else {
-            SegmentLevel::Warm
-        };
-
-        publish_new_ivf_and_retire_sources(
+        finish_and_publish(
             index,
             &[source_id],
-            target_level,
+            acc,
             dim,
             distance_type,
-            lists as u16,
+            lists,
             num_bits,
             rotation_seed,
             &centroids,
-            per_list_segments,
-            per_list_counts,
-            &written_ranges,
-            written_rows,
-        );
-
-        written_rows as i64
+            options.get_cold_segment_target_rows(),
+        )
     })
 }
 
@@ -513,10 +492,7 @@ pub(super) unsafe fn compact_warm_segments(index: &PgRelation) -> i64 {
             return 0;
         }
 
-        let mut sample = reservoir.finish();
-        let mut centroids = kmeans_plus_plus_init_from(&mut sample, requested_lists, distance_type);
-        centroids = lloyds_algorithm_from(&mut sample, &mut centroids, 25, distance_type);
-        drop(sample);
+        let centroids = train_centroids(reservoir, requested_lists, distance_type);
         let lists = centroids.len();
         if lists == 0 {
             retire_segments_only(index, &source_ids);
@@ -549,36 +525,18 @@ pub(super) unsafe fn compact_warm_segments(index: &PgRelation) -> i64 {
             });
         }
 
-        let (per_list_segments, per_list_counts, written_ranges) = acc.finish(index);
-        let written_rows: u64 = per_list_counts.iter().sum();
-        if written_rows == 0 {
-            retire_segments_only(index, &source_ids);
-            return 0;
-        }
-
-        let target_level = if written_rows >= options.get_cold_segment_target_rows() {
-            SegmentLevel::Cold
-        } else {
-            SegmentLevel::Warm
-        };
-
-        publish_new_ivf_and_retire_sources(
+        finish_and_publish(
             index,
             &source_ids,
-            target_level,
+            acc,
             dim,
             distance_type,
-            lists as u16,
+            lists,
             num_bits,
             rotation_seed,
             &centroids,
-            per_list_segments,
-            per_list_counts,
-            &written_ranges,
-            written_rows,
-        );
-
-        written_rows as i64
+            options.get_cold_segment_target_rows(),
+        )
     })
 }
 
@@ -640,6 +598,66 @@ unsafe fn retire_segments_only(index: &PgRelation, source_ids: &[u64]) {
         let (ptr, blocks) = directory.store(index);
         m.set_directory(ptr, blocks);
     });
+}
+
+/// Train IVF centroids from a finished reservoir sample: K-Means++ init plus a
+/// fixed Lloyd refinement. Shared by HOT->WARM consolidation and WARM->WARM/COLD
+/// compaction so the training schedule lives in one place.
+fn train_centroids(
+    reservoir: Reservoir,
+    requested_lists: usize,
+    distance_type: DistanceType,
+) -> Vec<Vec<f32>> {
+    let mut sample = reservoir.finish();
+    let mut centroids = kmeans_plus_plus_init_from(&mut sample, requested_lists, distance_type);
+    centroids = lloyds_algorithm_from(&mut sample, &mut centroids, 25, distance_type);
+    drop(sample);
+    centroids
+}
+
+/// Seal the Pass-2 accumulator, pick the target level from the surviving row
+/// count, and publish the new IVF segment while retiring the sources. Returns
+/// the rows written (0 when nothing survived, after retiring the sources).
+#[allow(clippy::too_many_arguments)]
+unsafe fn finish_and_publish(
+    index: &PgRelation,
+    source_ids: &[u64],
+    acc: Pass2Accumulator,
+    dim: usize,
+    distance_type: DistanceType,
+    lists: usize,
+    num_bits: u8,
+    rotation_seed: u64,
+    centroids: &[Vec<f32>],
+    cold_target_rows: u64,
+) -> i64 {
+    let (per_list_segments, per_list_counts, written_ranges) = acc.finish(index);
+    let written_rows: u64 = per_list_counts.iter().sum();
+    if written_rows == 0 {
+        retire_segments_only(index, source_ids);
+        return 0;
+    }
+    let target_level = if written_rows >= cold_target_rows {
+        SegmentLevel::Cold
+    } else {
+        SegmentLevel::Warm
+    };
+    publish_new_ivf_and_retire_sources(
+        index,
+        source_ids,
+        target_level,
+        dim,
+        distance_type,
+        lists as u16,
+        num_bits,
+        rotation_seed,
+        centroids,
+        per_list_segments,
+        per_list_counts,
+        &written_ranges,
+        written_rows,
+    );
+    written_rows as i64
 }
 
 #[allow(clippy::too_many_arguments)]

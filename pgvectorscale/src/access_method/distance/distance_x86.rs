@@ -395,7 +395,7 @@ pub unsafe fn distance_l2_sq16_fixed_pairwise_x86(qhat: &[i16], code: &[u8]) -> 
 }
 
 /// Fixed-range `sq16` pairwise, 4 lanes/step with widening i64 squares
-/// (differences up to 65534 square past i32).
+/// (u16 codes vs i16 qhat: squared differences can exceed i32).
 #[target_feature(enable = "avx2")]
 pub unsafe fn distance_l2_sq16_fixed_pairwise_x86_avx2(qhat: &[i16], code: &[u8]) -> f32 {
     use core::arch::x86_64::*;
@@ -408,10 +408,10 @@ pub unsafe fn distance_l2_sq16_fixed_pairwise_x86_avx2(qhat: &[i16], code: &[u8]
         let qh = _mm_loadl_epi64(qhat.as_ptr().add(i).cast()); // 4 x i16
         let qh32 = _mm256_cvtepi16_epi32(qh);
         let qh64 = _mm256_cvtepi32_epi64(_mm256_castsi256_si128(qh32));
-        // 4 codes: load the 8 bytes as __m128i and widen i16 -> i32 -> i64
-        // (each code gets its own lane).
-        let c = _mm_loadl_epi64(code.as_ptr().add(2 * i).cast()); // 4 x i16
-        let c32 = _mm256_cvtepi16_epi32(c);
+        // 4 codes: load the 8 bytes as __m128i and ZERO-extend u16 -> i32
+        // -> i64 (the codes are unsigned; each code gets its own lane).
+        let c = _mm_loadl_epi64(code.as_ptr().add(2 * i).cast()); // 4 x u16
+        let c32 = _mm256_cvtepu16_epi32(c);
         let c64 = _mm256_cvtepi32_epi64(_mm256_castsi256_si128(c32));
         let d = _mm256_sub_epi64(qh64, c64);
         acc = _mm256_add_epi64(acc, _mm256_mul_epi32(d, d));
@@ -423,8 +423,8 @@ pub unsafe fn distance_l2_sq16_fixed_pairwise_x86_avx2(qhat: &[i16], code: &[u8]
     let sum = _mm_add_epi64(lo, hi);
     let mut total = _mm_cvtsi128_si64(sum) + _mm_cvtsi128_si64(_mm_unpackhi_epi64(sum, sum));
     while i < n {
-        let c = i16::from_le_bytes([code[2 * i], code[2 * i + 1]]);
-        let d = qhat[i] as i64 - c as i64;
+        let c = u16::from_le_bytes([code[2 * i], code[2 * i + 1]]) as i64;
+        let d = qhat[i] as i64 - c;
         total += d * d;
         i += 1;
     }
@@ -455,8 +455,8 @@ pub unsafe fn distance_l2_sq16_fixed_pairwise_x86_avx512(qhat: &[i16], code: &[u
     }
     let mut total = _mm512_reduce_add_epi64(acc);
     while i < n {
-        let c = i16::from_le_bytes([code[2 * i], code[2 * i + 1]]);
-        let d = qhat[i] as i64 - c as i64;
+        let c = u16::from_le_bytes([code[2 * i], code[2 * i + 1]]) as i64;
+        let d = qhat[i] as i64 - c;
         total += d * d;
         i += 1;
     }

@@ -286,6 +286,7 @@ impl AdvisoryLockGuard {
     }
 
     /// Non-blocking attempt to acquire the exclusive reclamation lock.
+    #[allow(dead_code)] // wanted by the reclamation design (§4.4); no caller yet
     pub fn try_acquire_exclusive(key1: i64, key2: i64) -> Option<Self> {
         let key = Self::pack_key(key1, key2);
         let acquired = unsafe {

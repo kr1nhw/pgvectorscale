@@ -10,7 +10,7 @@
 
 use memoffset::*;
 use pgrx::pg_sys::AsPgCStr;
-use pgrx::{pg_sys, prelude::*, set_varsize_4b, void_ptr, PgRelation};
+use pgrx::{pg_sys, prelude::*, set_varsize_4b, PgRelation};
 use std::ffi::CStr;
 use std::fmt::Debug;
 

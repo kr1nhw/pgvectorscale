@@ -18,10 +18,8 @@ use crate::util::{
 };
 use pgvectorscale_derive::{Readable, Writeable};
 
-pub use node::{ArchivedRabitqNode, RabitqNode, RabitqNodeData};
-pub use storage::{
-    RabitqCacheEntry, RabitqSpeedupStorage, RabitqSpeedupStorageLsnPrivateData, RabitqVectorCache,
-};
+pub use node::RabitqNodeData;
+pub use storage::{RabitqCacheEntry, RabitqSpeedupStorage};
 
 /// Persisted RaBitQ quantizer configuration.  Stored in its own page (like
 /// SbqMeans) referenced from the meta page's quantizer metadata pointer, so
@@ -79,12 +77,14 @@ pub struct RabitqSearchDistanceMeasure {
     rotated_query: Vec<f32>,
     sum_q: f32,
     query_sum_of_x2: f32,
+    #[allow(dead_code)] // retained for distance dispatch; not read currently
     distance_type: DistanceType,
     num_bits: u8,
 }
 
 /// byte -> signed (lo, hi) nibble pair as f32 (low nibble first).
 /// Level ∈ [-8, 7]; nibble 0x08..0x0F decodes to -8..-1.
+#[allow(dead_code)] // used by code_l1 (legacy 4-bit path)
 pub const NIBBLE_LUT: [(f32, f32); 256] = {
     let mut lut = [(0.0f32, 0.0f32); 256];
     let mut b = 0usize;
@@ -100,6 +100,7 @@ pub const NIBBLE_LUT: [(f32, f32); 256] = {
 /// Code L1 distance.  For 4-bit codes the nibbles must be unpacked: the raw
 /// byte difference cancels low/high nibble contributions (lo diff -1, hi
 /// diff +1 yields byte diff 15 while the true L1 is 2).
+#[allow(dead_code)] // legacy 4-bit L1 path; no caller in the current engine
 pub fn code_l1(a: &[u8], b: &[u8], num_bits: u8) -> f32 {
     if num_bits == 4 {
         let mut d = 0.0f32;

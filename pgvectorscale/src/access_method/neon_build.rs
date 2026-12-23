@@ -48,6 +48,14 @@ pub unsafe fn with_unlogged_build<T>(index: pg_sys::Relation, build: impl FnOnce
     let forknum = pg_sys::ForkNumber::MAIN_FORKNUM;
 
     pg_sys::smgr_start_unlogged_build(smgr);
+    // Panic/error safety: no Rust cleanup guard is needed (or correct) here.
+    // If `build()` panics, pgrx's #[pg_guard] converts it to ereport(ERROR); any
+    // PG error (including the invariant `error!` below) longjmps. Either way the
+    // (sub)transaction aborts, and Neon's AtEOXact_neon xact callback resets
+    // unlogged_build_rel_info/phase on XACT_EVENT_ABORT while smgrDoPendingDeletes
+    // unlinks the orphaned fork. A Drop guard would NOT run on longjmp, and on
+    // unwind would call smgr_end_unlogged_build in the wrong phase (it asserts
+    // PHASE_2), risking the very crash it aims to prevent.
     let out = build();
 
     // The size must be read *before* phase 1 ends, and from the smgr rather than

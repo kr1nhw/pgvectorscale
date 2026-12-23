@@ -340,6 +340,19 @@ impl AgentVecDirectory {
         self.segments.iter().filter(|s| s.is_searchable())
     }
 
+    /// Per-item overhead margin for the single-page fast path in `store`.
+    /// `tsv_fresh_page_capacity()` already excludes the page header
+    /// (`PageHeaderData` through `pd_linp`) and the TSV special area, so
+    /// this only budgets what ONE chained item adds on top of its payload:
+    /// the 8-byte `ChainItemHeader` (archived `next` item pointer), the
+    /// 4-byte line pointer (`ItemIdData`), and up to 7 bytes of MAXALIGN(8)
+    /// padding — 19 bytes worst case, rounded up to 32 for slack against
+    /// layout/rounding drift between the static capacity estimate and the
+    /// live page's aligned free space.  Overestimating is safe (borderline
+    /// directories just take the multi-page writer); underestimating would
+    /// break `store`'s single-block return contract.
+    const SINGLE_PAGE_ITEM_OVERHEAD: usize = 32;
+
     /// Publish this directory as a fresh immutable chained item, returning its
     /// pointer and the number of contiguous blocks it occupies.
     ///
@@ -349,7 +362,7 @@ impl AgentVecDirectory {
     pub unsafe fn store(&self, index: &PgRelation) -> (ItemPointer, u32) {
         let bytes = self.serialize_to_vec();
         let mut stats = crate::access_method::stats::WriteStats::default();
-        if bytes.len() + 32 <= page::tsv_fresh_page_capacity() {
+        if bytes.len() + Self::SINGLE_PAGE_ITEM_OVERHEAD <= page::tsv_fresh_page_capacity() {
             let page = WritablePage::new_recyclable(index, PageType::AgentVecDirectory);
             let blk = page.get_block_number();
             page.commit();
@@ -365,21 +378,19 @@ impl AgentVecDirectory {
 
     /// Read a published directory item.
     pub fn load(index: &PgRelation, pointer: ItemPointer) -> AgentVecDirectory {
-        unsafe {
-            let mut stats = crate::access_method::stats::WriteStats::default();
-            let mut tape = ChainItemReader::new(index, PageType::AgentVecDirectory, &mut stats);
-            let mut buf: Vec<u8> = Vec::new();
-            for item in tape.read(pointer) {
-                buf.extend_from_slice(item.get_data_slice());
-            }
-            rkyv::from_bytes::<AgentVecDirectory>(&buf).unwrap_or_else(|e| {
-                crate::util::corrupt_data(format!(
-                    "agentvec: directory parse failed ({} bytes): {:?}",
-                    buf.len(),
-                    e
-                ))
-            })
+        let mut stats = crate::access_method::stats::WriteStats::default();
+        let mut tape = ChainItemReader::new(index, PageType::AgentVecDirectory, &mut stats);
+        let mut buf: Vec<u8> = Vec::new();
+        for item in tape.read(pointer) {
+            buf.extend_from_slice(item.get_data_slice());
         }
+        rkyv::from_bytes::<AgentVecDirectory>(&buf).unwrap_or_else(|e| {
+            crate::util::corrupt_data(format!(
+                "agentvec: directory parse failed ({} bytes): {:?}",
+                buf.len(),
+                e
+            ))
+        })
     }
 }
 

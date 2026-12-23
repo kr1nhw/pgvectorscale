@@ -19,7 +19,7 @@ use crate::{
             GreedySearchStats, StatsDistanceComparison, StatsHeapNodeRead, StatsNodeModify,
             StatsNodeRead, StatsNodeWrite,
         },
-        storage::{NodeDistanceMeasure, Storage},
+        storage::Storage,
         storage_common::get_index_vector_attribute,
     },
     util::{

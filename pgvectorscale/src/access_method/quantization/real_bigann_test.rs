@@ -67,10 +67,16 @@ fn real_bigann_8bit_ranking() {
     }
     exact.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
     est.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
-    let exact_top = exact[0].0;
-    let est_top = est[0].0;
-    eprintln!("exact top5: {:?}", &exact[..5]);
-    eprintln!("est   top5: {:?}", &est[..5]);
+    let exact_top = exact
+        .first()
+        .expect("no candidate vectors in /tmp/est_test.csv (only the id=-1 query?)")
+        .0;
+    let est_top = est
+        .first()
+        .expect("no candidate vectors in /tmp/est_test.csv (only the id=-1 query?)")
+        .0;
+    eprintln!("exact top5: {:?}", &exact[..exact.len().min(5)]);
+    eprintln!("est   top5: {:?}", &est[..est.len().min(5)]);
     assert_eq!(est_top, exact_top, "8-bit estimator must rank the exact NN first");
     }
 }

@@ -68,7 +68,7 @@ pub unsafe extern "C-unwind" fn ambulkdelete(
         // concurrent insert's seal cannot be clobbered (the header is always
         // re-parsed under the lock before publishing).
         let dead_before = total_dead;
-        let (num_entries, retired, item_used, unused_item) = unsafe {
+        let (num_entries, retired, _item_used, unused_item) = unsafe {
             IvfListHeader::update(&index_rel, header_block, |header| {
                 let segment_list = IvfSegmentList::load(&index_rel, header.segment_list);
 
@@ -78,7 +78,7 @@ pub unsafe extern "C-unwind" fn ambulkdelete(
                         let is_dead = if let Some(cb) = callback {
                             let mut tid_data = pg_sys::ItemPointerData::default();
                             entry.heap_tid.to_item_pointer_data(&mut tid_data);
-                            unsafe { cb(&mut tid_data, callback_state) }
+                            cb(&mut tid_data, callback_state)
                         } else {
                             false
                         };

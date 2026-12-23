@@ -371,6 +371,7 @@ impl<'a> IvfEntrySlice<'a> {
 /// Writer for IVF entry pages.
 pub struct IvfEntryWriter<'a> {
     index: &'a PgRelation,
+    #[allow(dead_code)] // retained from the per-list writer shape; not read
     list_id: u16,
     entries: Vec<IvfEntry>,
 }

@@ -24,6 +24,7 @@ use self::{
 /// corruption from an internal bug — while still unwinding the Rust frames on
 /// the way out, so every RAII buffer lock is released before the transaction
 /// aborts.
+#[allow(unreachable_code)]
 pub fn corrupt_data(message: String) -> ! {
     // `ereport!` expands to a statement, so the diverging return needs its own
     // terminator (the macro's own `unreachable!()` runs first).

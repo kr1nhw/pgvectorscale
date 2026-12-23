@@ -119,6 +119,7 @@ pub struct FileSample {
     rows: usize,
     file: *mut pg_sys::BufFile,
     /// Read buffer, `chunk_rows * dim` values.
+    #[allow(dead_code)] // allocated for the reader path but not yet wired in
     scratch: Vec<f32>,
 }
 

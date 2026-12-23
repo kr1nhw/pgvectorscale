@@ -451,7 +451,9 @@ mod tests {
     /// loads, so nothing fails until the first `CREATE INDEX ... WITH (...)`,
     /// which then reports
     ///
-    ///     ERROR:  unrecognized parameter "ivf_lists"
+    /// ```text
+    /// ERROR:  unrecognized parameter "ivf_lists"
+    /// ```
     ///
     /// — the exact symptom this crate hit once and must never hit again.
     #[pg_test]
@@ -1398,7 +1400,7 @@ mod tests {
             }
         }
 
-        let header = unsafe { AgentVecSegmentHeader::load(&index, header_pointer) };
+        let header = AgentVecSegmentHeader::load(&index, header_pointer);
         let chains = header.chain_starts();
         assert_eq!(chains.len(), 4, "one chain per batch: {chains:?}");
         assert_eq!(header.num_entries, 5000);
@@ -1463,7 +1465,7 @@ mod tests {
 
         // Exactly the killed entries are dead — nothing from another chain, and
         // nothing tombstoned twice (which `mark_dead` would have raised on).
-        let header = unsafe { AgentVecSegmentHeader::load(&index, header_pointer) };
+        let header = AgentVecSegmentHeader::load(&index, header_pointer);
         assert_eq!(
             header.num_entries, 5000,
             "the sweep does not remove entries"

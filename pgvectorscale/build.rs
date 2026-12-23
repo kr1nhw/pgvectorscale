@@ -28,9 +28,11 @@ fn main() {
     let obj = out_dir.join("test_stubs.o");
     let lib = out_dir.join("libtest_stubs.a");
 
-    let mut cc = cc::Build::new();
-    cc.file("test_stubs.c").warnings(false);
-    let compiler = cc.get_compiler();
+    // `.warnings(false)` is load-bearing: `get_compiler()` bakes the warning
+    // flags into the returned command (`-w` here; a plain `Build::new()`
+    // would add `-Wall -Wextra` when CFLAGS is unset).  The source file is
+    // passed manually below, so no `.file()` registration is needed.
+    let compiler = cc::Build::new().warnings(false).get_compiler();
     let mut compile = compiler.to_command();
     compile.arg("-c").arg("test_stubs.c").arg("-o").arg(&obj);
     let status = compile

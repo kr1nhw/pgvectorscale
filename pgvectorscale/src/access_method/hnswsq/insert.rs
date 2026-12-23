@@ -75,7 +75,7 @@ unsafe fn free_offset(
 
             let nitemid = PageGetItemId(npage, neighbor_offno);
 
-            let mut page_free = (*eitemid).lp_len() as usize + pg_sys::PageGetFreeSpace(page);
+            let page_free = (*eitemid).lp_len() as usize + pg_sys::PageGetFreeSpace(page);
             let mut npage_free = (*nitemid).lp_len() as usize;
             if neighbor_page != element_page {
                 npage_free += pg_sys::PageGetFreeSpace(npage);
@@ -168,7 +168,7 @@ pub unsafe fn add_element_on_disk(
     let mut free_offno = pg_sys::InvalidOffsetNumber;
     let mut free_neighbor_offno = pg_sys::InvalidOffsetNumber;
     let mut new_insert_page = pg_sys::InvalidBlockNumber;
-    let mut tuple_version: u8 = 0;
+    let tuple_version: u8;
 
     let mut buf: pg_sys::Buffer;
     let mut page: pg_sys::Page;
@@ -616,7 +616,7 @@ pub unsafe fn update_neighbors_on_disk(
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn update_neighbors_on_disk_with_arena(
     index: pg_sys::Relation,
-    base: pg_sys::BlockNumber,
+    _base: pg_sys::BlockNumber,
     support: &Support,
     e: *mut Element,
     m: usize,

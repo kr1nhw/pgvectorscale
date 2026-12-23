@@ -3,6 +3,8 @@
 //! Implements serial and parallel build pipelines for IVF indexes.
 
 use pgrx::*;
+use pg_sys::{FunctionCall0Coll, InvalidOid};
+use pgrx::pg_sys::index_getprocinfo;
 use rand::prelude::*;
 use rand::rngs::SmallRng;
 
@@ -190,6 +192,25 @@ impl AssignState {
     }
 }
 
+/// IVF opclass support function 1 returns the distance type (see `ivf_validate`).
+const IVF_DISTANCE_TYPE_PROC: u16 = 1;
+
+/// The distance metric this index was created for, taken from the operator
+/// class's support function 1 (same mechanism as agentvec/diskann). The build
+/// must honor the opclass (L2 / cosine / inner product) rather than assume L2,
+/// otherwise the cosine normalization in the sampling/assign callbacks is
+/// skipped and the meta page records the wrong metric.
+fn index_distance_type(indexrel: pg_sys::Relation) -> DistanceType {
+    unsafe {
+        let fmgr_info = index_getprocinfo(indexrel, 1, IVF_DISTANCE_TYPE_PROC);
+        if fmgr_info.is_null() {
+            error!("ivf: no distance type function found for index");
+        }
+        let result = FunctionCall0Coll(fmgr_info, InvalidOid).value() as u16;
+        DistanceType::from_u16(result)
+    }
+}
+
 /// Build a new IVF index (streaming two-pass version).
 #[pg_guard]
 pub unsafe extern "C-unwind" fn ambuild(
@@ -217,7 +238,7 @@ unsafe fn ambuild_body(
     let heap_rel = unsafe { PgRelation::from_pg(heap) };
     let index_rel = unsafe { PgRelation::from_pg(index) };
     let options = TSVIvfOptions::from_relation(&index_rel);
-    let distance_type = DistanceType::L2;
+    let distance_type = index_distance_type(index);
 
     let atttypmod = index_rel
         .tuple_desc()
@@ -253,7 +274,7 @@ unsafe fn ambuild_body(
     let reltuples = sample_state.nrows as f64;
 
     if sample_state.reservoir.is_empty() {
-        write_empty_index(&index_rel, &options, num_dimensions as u32);
+        write_empty_index(&index_rel, &options, num_dimensions as u32, distance_type);
         let mut pg_result = unsafe { PgBox::<pg_sys::IndexBuildResult>::alloc0() };
         pg_result.heap_tuples = reltuples;
         pg_result.index_tuples = 0.0;
@@ -590,18 +611,24 @@ pub extern "C-unwind" fn ambuildempty(index: pg_sys::Relation) {
     unsafe {
         let index_rel = PgRelation::from_pg(index);
         let options = TSVIvfOptions::from_relation(&index_rel);
+        let distance_type = index_distance_type(index);
         let atttypmod = index_rel
             .tuple_desc()
             .get(0)
             .map(|attr| attr.atttypmod)
             .unwrap_or(-1);
         let num_dimensions = validate_typmod_dimension(atttypmod, MAX_DIMENSION as usize, "ivf");
-        write_empty_index(&index_rel, &options, num_dimensions as u32);
+        write_empty_index(&index_rel, &options, num_dimensions as u32, distance_type);
     }
 }
 
 /// Write the minimal IVF on-disk structure.
-fn write_empty_index(index: &PgRelation, options: &TSVIvfOptions, num_dimensions: u32) {
+fn write_empty_index(
+    index: &PgRelation,
+    options: &TSVIvfOptions,
+    num_dimensions: u32,
+    distance_type: DistanceType,
+) {
     let num_lists = options.get_lists() as usize;
     let mut rng = SmallRng::from_entropy();
     let rotation_seed: u64 = rng.gen();
@@ -611,7 +638,7 @@ fn write_empty_index(index: &PgRelation, options: &TSVIvfOptions, num_dimensions
             index,
             IVF_STANDALONE_BASE,
             num_dimensions,
-            DistanceType::L2,
+            distance_type,
             num_lists as u16,
             options.get_storage_type(),
             options.get_num_bits(),
@@ -719,7 +746,7 @@ pub fn build_ivf_index_serial(
     num_dimensions: u32,
 ) -> IvfBuildResult {
     if vectors.is_empty() {
-        write_empty_index(index, options, num_dimensions);
+        write_empty_index(index, options, num_dimensions, distance_type);
         return IvfBuildResult {
             num_tuples: 0,
             centroids: Vec::new(),
@@ -781,14 +808,17 @@ pub fn build_ivf_index_serial(
         meta_page.store(index, IVF_STANDALONE_BASE, false);
     }
 
-    for list_id in 0..num_lists {
-        let entries: Vec<IvfEntry> = assigned
-            .iter()
-            .enumerate()
-            .filter(|(_, (l, _))| *l == list_id as u16)
-            .map(|(i, (_, code))| IvfEntry::new(heap_tids[i], code.clone()))
-            .collect();
+    // Bucket the assigned vectors into per-list entry buffers in one O(V) pass,
+    // moving each code (no clone). The previous shape re-scanned all of
+    // `assigned` for every list — O(V x L) with a fresh filter/collect per list —
+    // which dominates build time at millions of vectors x thousands of lists.
+    let mut list_entries: Vec<Vec<IvfEntry>> = vec![Vec::new(); num_lists];
+    for (i, (list_id, code)) in assigned.into_iter().enumerate() {
+        list_entries[list_id as usize].push(IvfEntry::new(heap_tids[i], code));
+    }
 
+    for list_id in 0..num_lists {
+        let entries = std::mem::take(&mut list_entries[list_id]);
         let count = entries.len() as u64;
         let segment = seal_entries(index, entries);
         let segments = if segment.is_empty() {
